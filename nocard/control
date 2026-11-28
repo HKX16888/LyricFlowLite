@@ -1,8 +1,8 @@
 Package: com.danny.lyricflownocard
 Name: LyricFlow 原生播放器补丁
-Version: 1.1.0
+Version: 1.2.0
 Architecture: iphoneos-arm64
-Description: 给原版 LyricFlow 1.4.1 用的外挂补丁（不改原插件一个字节）：隐藏插件自带的播放器卡片，把锁屏底部让给 iOS 原生 Now Playing 播放器；同时修复网易云/酷狗歌词 1.6 秒后消失。其余歌词功能（景深滚动、卡拉OK、翻译、对唱、ColorFlow、长按偏移等）全部保持原样。卸载即完全恢复。
+Description: LyricFlow 1.4.1 外挂补丁（不改原插件一个字节）：摘掉插件自己的播放器卡片（对象保留，歌词布局不变），拦掉插件对 iOS 原生 Now Playing 的透明度压制，把锁屏底部留给系统播放器；并修复网易云/酷狗歌词 1.6 秒消失。其余歌词功能全部保持原样，卸载即完全恢复。
 Maintainer: HKX16888
 Author: HKX16888
 Section: Tweaks
