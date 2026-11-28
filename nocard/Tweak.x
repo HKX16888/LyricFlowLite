@@ -97,17 +97,20 @@ static BOOL LFInstall(void) {
 	return YES;
 }
 
+static void LFAttemptInstall(int left);
+
+static void LFAttemptInstall(int left) {
+	if (LFInstall()) return;
+	if (left <= 0) return;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+	               dispatch_get_main_queue(), ^{
+		LFAttemptInstall(left - 1);
+	});
+}
+
 __attribute__((constructor)) static void LFInit(void) {
-	dispatch_async(dispatch_get_main_queue(), ^{
-		__block void (^attempt)(int);
-		attempt = [^void(int left) {
-			if (LFInstall()) return;
-			if (left <= 0) return;
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-			               dispatch_get_main_queue(), ^{
-				attempt(left - 1);
-			});
-		} copy];
-		attempt(75);   // 最多等 15 秒，等 LyricFlow.dylib 的类注册完
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+	               dispatch_get_main_queue(), ^{
+		LFAttemptInstall(75);   // 最多等 15 秒，等 LyricFlow.dylib 的类注册完
 	});
 }
