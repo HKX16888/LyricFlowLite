@@ -37,6 +37,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)hide;
 - (void)show;
 
+/// 周期性「重新声明」自己该是可见的（对应 1.4.1 的 updateReassertTimer）。
+/// 锁屏层级随时会被系统重建、被别的插件压制，歌单一过 30 秒就容易出现
+/// 「视图还在、画面没了」，所以每隔 0.5 秒强制把可见状态推回去。
+- (void)reassertVisibility;
+
 @end
 
 NS_ASSUME_NONNULL_END

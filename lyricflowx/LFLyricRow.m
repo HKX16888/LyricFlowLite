@@ -403,4 +403,9 @@ static id LFMakeBlurFilter(CGFloat radius) {
     return _lastDistance == 0;
 }
 
+- (void)invalidateDistanceCache {
+    _hasDistance = NO;
+    _lastDistance = NSNotFound;
+}
+
 @end

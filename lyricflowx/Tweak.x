@@ -125,6 +125,7 @@ static void LFWatchdogDisarm(void) {
 @property (nonatomic) NSTimeInterval lastMRElapsed;
 @property (nonatomic) BOOL hasLastMR;
 @property (nonatomic) NSTimeInterval lyricFetchedAt;
+@property (nonatomic) NSTimeInterval lastReassert;
 
 + (instancetype)shared;
 - (void)startIfNeeded;
@@ -340,6 +341,21 @@ static void LFWatchdogDisarm(void) {
 
 - (void)timerTick {
     if (![LFPreferences shared].enabled) return;
+
+    // 可见性守护（0.5s 一次）：锁屏层级被系统重建 / 被别的插件压制时，
+    // 视图会留在原地但画面没了 —— 只有点得着、看不见。这里反复把状态推回去。
+    NSTimeInterval nowR = CACurrentMediaTime();
+    if (nowR - self.lastReassert > 0.5) {
+        self.lastReassert = nowR;
+        UIView *host = self.hostView;
+        if (host && host.window) {
+            if (!self.overlay || self.overlay.superview != host || self.overlay.window == nil) {
+                [self attachOverlayIfNeeded];
+            } else {
+                [self.overlay reassertVisibility];
+            }
+        }
+    }
 
     if (!self.currentTitle.length) {
         NSTimeInterval now0 = CACurrentMediaTime();

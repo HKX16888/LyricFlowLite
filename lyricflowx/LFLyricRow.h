@@ -44,6 +44,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 当前行是否为卡拉OK 激活态（用于点击行跳转时取时间）
 - (BOOL)isActiveStyle;
 
+/// 丢掉「上次已应用的透明度/缩放」缓存，下一次 updateDistance 必定重刷
+- (void)invalidateDistanceCache;
+
 @end
 
 NS_ASSUME_NONNULL_END

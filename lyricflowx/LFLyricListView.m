@@ -13,9 +13,16 @@ static NSString *LFStyleName(NSInteger mode) {
 
 @interface LFLyricListView () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 
+/// 不滚动的容器：渐变遮罩挂在它身上。
+/// 之前遮罩挂在 _scroll.layer 上，而 UIScrollView 的 bounds.origin 就是 contentOffset，
+/// 遮罩只在 layoutSubviews 里设过一次，歌詞一往上滚遮罩就跟着"留"在原地并漂出屏幕，
+/// 整层歌词被 mask 裁成透明 —— 画面没了、视图还在，所以还能点着跳转。
+@property (nonatomic, strong) UIView *viewport;
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) NSMutableArray<LFLyricRow *> *rows;
 @property (nonatomic, strong) CAGradientLayer *fadeMask;
+@property (nonatomic) BOOL wantVisible;
+@property (nonatomic) NSTimeInterval lastReassert;
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, strong) UIPanGestureRecognizer *hpan;
 
@@ -60,8 +67,14 @@ static NSString *LFStyleName(NSInteger mode) {
         _scroll.alwaysBounceVertical = YES;
         _scroll.delegate = self;
         _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+
+        _viewport = [[UIView alloc] initWithFrame:self.bounds];
+        _viewport.backgroundColor = [UIColor clearColor];
+        _viewport.clipsToBounds = NO;
+        [_viewport addSubview:_scroll];
+        [self addSubview:_viewport];
+
         [_scroll.panGestureRecognizer addTarget:self action:@selector(panHint:)];
-        [self addSubview:_scroll];
 
         _fadeMask = [CAGradientLayer layer];
         _fadeMask.colors = @[(id)[UIColor clearColor].CGColor,
@@ -69,7 +82,8 @@ static NSString *LFStyleName(NSInteger mode) {
                              (id)[UIColor blackColor].CGColor,
                              (id)[UIColor clearColor].CGColor];
         _fadeMask.locations = @[@0.0, @0.14, @0.84, @1.0];
-        _scroll.layer.mask = _fadeMask;
+        // 挂在不会滚动的 viewport 上，遮罩永远对齐可视区，不随内容偏移
+        _viewport.layer.mask = _fadeMask;
 
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
                                                                              action:@selector(handleTap:)];
@@ -111,8 +125,9 @@ static NSString *LFStyleName(NSInteger mode) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    _scroll.frame = self.bounds;
-    _fadeMask.frame = _scroll.bounds;
+    _viewport.frame = self.bounds;
+    _scroll.frame = _viewport.bounds;
+    _fadeMask.frame = _viewport.bounds;
 
     CGFloat half = self.bounds.size.height / 2.0;
     _scroll.contentInset = UIEdgeInsetsMake(half, 0, half, 0);
@@ -175,6 +190,8 @@ static NSString *LFStyleName(NSInteger mode) {
 - (void)clear {
     _track = nil;
     _activeIndex = NSNotFound;
+    _lastAppliedIndex = NSNotFound;
+    _wantVisible = NO;
     for (LFLyricRow *r in _rows) [r removeFromSuperview];
     [_rows removeAllObjects];
     _link.paused = YES;
@@ -182,16 +199,45 @@ static NSString *LFStyleName(NSInteger mode) {
 }
 
 - (void)hide {
+    _wantVisible = NO;
     _link.paused = YES;
     [UIView animateWithDuration:0.2 animations:^{ self.alpha = 0; }];
 }
 
 - (void)show {
     if (!_rows.count) return;
+    _wantVisible = YES;
+    if (self.hidden) self.hidden = NO;
     if (self.alpha < 0.98) {
         [UIView animateWithDuration:0.25 animations:^{ self.alpha = 1; }];
     }
     _link.paused = NO;
+}
+
+/// 每 0.5 秒被管理器调用一次：把「我应该是可见的」这件事反复推回去。
+/// 锁屏上的 Now Playing 卡片会被系统重建、被别的插件压制、被原版 LyricFlow 的
+/// reassert 定时器顺手压掉，光靠一次性的 show 顶不住 —— 1.4.1 也是靠同一个套路活着。
+- (void)reassertVisibility {
+    if (!_rows.count) return;
+    if (!self.window) return;      // 已经不在任何窗口里（比如已解锁），别硬拉
+    _wantVisible = YES;            // 锁屏在，就该看得见
+
+    if (self.hidden) self.hidden = NO;
+    if (self.alpha < 0.9) self.alpha = 1;
+    if (_viewport.hidden) _viewport.hidden = NO;
+    if (_scroll.hidden) _scroll.hidden = NO;
+
+    if (_fadeMask.frame.size.height < 1) _fadeMask.frame = _viewport.bounds;
+    if (!_viewport.layer.mask) _viewport.layer.mask = _fadeMask;
+
+    // 行被别的代码设成透明/隐藏时，强制按当前距离重刷一遍
+    NSInteger active = _activeIndex;
+    if (active != NSNotFound && active < (NSInteger)_rows.count) {
+        for (LFLyricRow *row in _rows) [row invalidateDistanceCache];
+        [self applyActiveIndexAnimated:NO];
+    }
+
+    if (_link.paused && self.window) _link.paused = NO;
 }
 
 - (void)setPlaying:(BOOL)playing {
@@ -439,6 +485,7 @@ static NSString *LFStyleName(NSInteger mode) {
     UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:blur];
     v.layer.cornerRadius = 16;
     v.clipsToBounds = YES;
+    v.userInteractionEnabled = NO;   // 只是提示，不抢歌词的点击
     UILabel *l = [UILabel new];
     l.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightSemibold];
     l.textColor = [UIColor whiteColor];
