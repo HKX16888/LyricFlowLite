@@ -1,5 +1,6 @@
 #import "LFLyricFetcher.h"
 #import <CoreFoundation/CoreFoundation.h>
+#import <math.h>
 
 @implementation LFLyricFetcher {
     NSCache *_memoryCache;
