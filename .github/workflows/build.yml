@@ -15,6 +15,17 @@ jobs:
       - name: Setup Theos
         uses: Randomblock1/theos-action@v1
 
+      - name: Fix Preferences framework tbd
+        run: |
+          SDK=$(ls -d $THEOS/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
+          echo "using SDK: $SDK"
+          PF="$SDK/System/Library/PrivateFrameworks/Preferences.framework"
+          mkdir -p "$PF"
+          curl -sL -o "$PF/Preferences.tbd" \
+            "https://raw.githubusercontent.com/theos/sdks/master/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks/Preferences.framework/Preferences.tbd"
+          echo "--- Preferences.framework 内容 ---"
+          ls -la "$PF"
+
       - name: Build package
         run: |
           make clean
