@@ -105,6 +105,15 @@
 			<key>label</key><string>查看 / 清空已隔离的曲目</string>
 			<key>action</key><string>resetBlacklist</string>
 		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>崩溃现场：插件会把「切歌 / 取词 / 铺行 / 首次刷新」一步步记下来并立刻写盘。真崩过的话，最后一行就停在出问题的那一步 —— 点下面打开，截图发给开发者即可定位。</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>查看上次崩溃现场（黑匣子）</string>
+			<key>action</key><string>showTrace</string>
+		</dict>
 	</array>
 </dict>
 </plist>

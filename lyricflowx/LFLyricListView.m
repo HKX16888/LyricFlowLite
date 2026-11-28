@@ -15,6 +15,38 @@ static NSString *LFStyleName(NSInteger mode) {
 /// 真遇到几千行（某些 LRC 把副歌重复几百遍），铺满视图会直接把 SpringBoard 拖死。
 static const NSInteger kLFMaxRows = 500;
 
+#pragma mark - 弱代理
+
+/// CADisplayLink / NSTimer 都会强引用 target。直接拿 self 当 target 的话，
+/// 「self → link → self」就成了环，dealloc 永远不来，整个歌词层永久泄漏并继续 60fps 跑。
+/// 这个代理只弱持有真实 target，交给它去转发。
+@interface LFWeakProxy : NSObject
+@property (nonatomic, weak) id target;
++ (instancetype)proxyWithTarget:(id)target;
+@end
+
+@implementation LFWeakProxy
++ (instancetype)proxyWithTarget:(id)target {
+    LFWeakProxy *p = [LFWeakProxy new];
+    p.target = target;
+    return p;
+}
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    return [self.target respondsToSelector:aSelector];
+}
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    return self.target;
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    return [self.target methodSignatureForSelector:sel];
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    if ([self.target respondsToSelector:invocation.selector]) {
+        [invocation invokeWithTarget:self.target];
+    }
+}
+@end
+
 @interface LFLyricListView () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 
 /// 不滚动的容器：渐变遮罩挂在它身上。
@@ -28,6 +60,7 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic) BOOL wantVisible;
 @property (nonatomic) NSTimeInterval lastReassert;
 @property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, strong) LFWeakProxy *linkProxy;
 @property (nonatomic, strong) UIPanGestureRecognizer *hpan;
 
 @property (nonatomic, strong, nullable) LFLyricTrack *track;
@@ -120,7 +153,11 @@ static const NSInteger kLFMaxRows = 500;
 
         // 滚动插值：60fps 把 contentOffset 平滑推向当前行，
         // 比 UIView 动画稳得多，也不会和手指拖动打架。
-        _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
+        // 注意 target 必须是弱代理：CADisplayLink 会强引用 target，
+        // 直接传 self 就形成「self → link → self」的环，dealloc 永远不会被调用，
+        // 整个歌词层（几十个 label + 滤镜 + 一个 60fps 定时器）就永久泄漏在 SpringBoard 里。
+        _linkProxy = [LFWeakProxy proxyWithTarget:self];
+        _link = [CADisplayLink displayLinkWithTarget:_linkProxy selector:@selector(onFrame)];
         _link.paused = YES;
         [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
@@ -372,20 +409,28 @@ static const NSInteger kLFMaxRows = 500;
 }
 
 - (void)onFrame {
-    if (self.alpha < 0.05) { _link.paused = YES; return; }
-    if (_activeIndex == NSNotFound || _activeIndex >= (NSInteger)_rows.count) return;
-    if (_userScrolling) return;
+    // 每帧都跑的代码必须自己兜住异常：这里抛一次就是 60 次/秒，
+    // 冒到 runloop 顶层就是 SpringBoard 崩溃。
+    @try {
+        if (!self.window) { _link.paused = YES; return; }   // 已经不在屏幕上了，别再空转
+        if (self.alpha < 0.05) { _link.paused = YES; return; }
+        if (_activeIndex == NSNotFound || _activeIndex >= (NSInteger)_rows.count) return;
+        if (_userScrolling) return;
 
-    CGFloat target = [self offsetForRow:_activeIndex];
-    CGFloat cur = _scroll.contentOffset.y;
-    CGFloat delta = target - cur;
-    if (fabs(delta) < 0.5) {
-        if (cur != target) _scroll.contentOffset = CGPointMake(0, target);
-        return;
+        CGFloat target = [self offsetForRow:_activeIndex];
+        CGFloat cur = _scroll.contentOffset.y;
+        CGFloat delta = target - cur;
+        if (fabs(delta) < 0.5) {
+            if (cur != target) _scroll.contentOffset = CGPointMake(0, target);
+            return;
+        }
+        // 临界阻尼感：0.16 的插值系数，60fps 下大约 0.35s 到位，不飘不跳
+        CGFloat next = cur + delta * 0.16;
+        _scroll.contentOffset = CGPointMake(0, next);   // x 恒为 0，杜绝水平偏移
+    } @catch (NSException *e) {
+        _link.paused = YES;
+        NSLog(@"[LyricFlowX] onFrame 异常，已暂停滚动: %@", e);
     }
-    // 临界阻尼感：0.16 的插值系数，60fps 下大约 0.35s 到位，不飘不跳
-    CGFloat next = cur + delta * 0.16;
-    _scroll.contentOffset = CGPointMake(0, next);   // x 恒为 0，杜绝水平偏移
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
