@@ -1,0 +1,23 @@
+name: Patch LyricFlow 1.4.1
+
+on:
+  workflow_dispatch:
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply binary patches and repack deb
+        working-directory: patchflow
+        run: |
+          python3 patch_ci.py
+          ls -la *.deb
+
+      - name: Upload patched deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: LyricFlow_1.4.1_patched
+          path: patchflow/*.deb
