@@ -47,6 +47,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
     id _blurFilter;
     CGFloat _appliedRadius;
+    CGFloat _appliedScale;
 
     BOOL _karaokeActive;
     CGFloat _karaokeProgress;
@@ -70,7 +71,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
         _baseLabel = [UILabel new];
         _baseLabel.numberOfLines = 1;
         _baseLabel.adjustsFontSizeToFitWidth = YES;
-        _baseLabel.minimumScaleFactor = 0.62;
+        _baseLabel.minimumScaleFactor = 0.5;   // 长句再让一点，别把字裁掉
         _baseLabel.lineBreakMode = NSLineBreakByClipping;
         _baseLabel.backgroundColor = [UIColor clearColor];
         [_scaleContainer addSubview:_baseLabel];
@@ -78,7 +79,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
         _sweepLabel = [UILabel new];
         _sweepLabel.numberOfLines = 1;
         _sweepLabel.adjustsFontSizeToFitWidth = YES;
-        _sweepLabel.minimumScaleFactor = 0.62;
+        _sweepLabel.minimumScaleFactor = 0.5;
         _sweepLabel.lineBreakMode = NSLineBreakByClipping;
         _sweepLabel.backgroundColor = [UIColor clearColor];
         [_scaleContainer addSubview:_sweepLabel];
@@ -166,6 +167,12 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
     CGFloat rowH = _vpad * 2 + _mainHeight + (showTrans ? 4 + _transHeight : 0);
     _rowHeight = rowH;
+
+    // ⚠️ 关键修复：容器身上带着 scale 变换时去设 frame，UIKit 会按变换做反向换算，
+    // 把容器撑成 width/scale 宽、整体向左偏（越小越偏）—— 于是"居中"的歌词
+    // 越往下滚越往左飘，左对齐时第一两个字直接被推出可视区。
+    // 所以先归零变换、按干净坐标摆好，再把缩放加回去。
+    _scaleContainer.transform = CGAffineTransformIdentity;
     self.frame = CGRectMake(self.frame.origin.x, self.frame.origin.y, width, rowH);
     _scaleContainer.frame = CGRectMake(0, 0, width, rowH);
 
@@ -174,6 +181,9 @@ static id LFMakeBlurFilter(CGFloat radius) {
     _translationLabel.frame = CGRectMake(_inset, _vpad + _mainHeight + 4, _textWidth, _transHeight);
     _translationLabel.font = _transFont;
     _translationLabel.text = _transText;
+
+    CGFloat keep = (_appliedScale > 0.01) ? _appliedScale : 1.0;
+    _scaleContainer.transform = CGAffineTransformMakeScale(keep, keep);
 
     [self applyPalette:palette mode:mode prefs:prefs];
     [self updateSweepMaskFrame];
@@ -201,7 +211,14 @@ static id LFMakeBlurFilter(CGFloat radius) {
 #pragma mark - 配色
 
 - (void)applyPalette:(LFPalette *)palette mode:(NSInteger)mode prefs:(LFPreferences *)prefs {
-    if (!palette) palette = _palette ?: [LFPalette defaultPalette];
+    // 颜色默认一律纯白。
+    // 之前是从封面上「最鲜艳的那个像素」取色（LFPalette），换一首歌就换一个色 ——
+    // 红灯罩就是红的、树叶就是绿的，看起来完全像随机。想要跟着封面走再去设置里打开。
+    if (![prefs followArtworkColor]) {
+        palette = [LFPalette defaultPalette];
+    } else if (!palette) {
+        palette = _palette ?: [LFPalette defaultPalette];
+    }
     _palette = palette;
 
     BOOL active = (_lastDistance == 0);
@@ -293,6 +310,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
     }
 
     CGAffineTransform tr = CGAffineTransformMakeScale(scale, scale);
+    _appliedScale = scale;
     void (^apply)(void) = ^{
         self->_scaleContainer.transform = tr;
         self->_scaleContainer.alpha = alpha;

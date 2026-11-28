@@ -17,6 +17,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL showTranslation;
 @property (nonatomic, readonly) BOOL karaokeWordSweep;
 @property (nonatomic, readonly) BOOL depthBlurEnabled;
+/// 歌词颜色跟随封面取色（默认 NO：一律纯白，不会每首歌变色）
+@property (nonatomic, readonly) BOOL followArtworkColor;
 @property (nonatomic, readonly) BOOL duetRightAlign;
 @property (nonatomic, readonly) BOOL tapLineToSeek;
 @property (nonatomic, readonly) BOOL longPressOffsetEnabled;

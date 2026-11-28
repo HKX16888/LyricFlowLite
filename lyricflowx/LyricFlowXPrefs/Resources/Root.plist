@@ -26,6 +26,13 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
+			<key>label</key><string>歌词颜色跟随封面取色（关闭=一律纯白）</string>
+			<key>defaults</key><string>com.danny.lyricflowx</string>
+			<key>key</key><string>followArtworkColor</string>
+			<key>default</key><false/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSSwitchCell</string>
 			<key>label</key><string>非当前行高斯景深模糊</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>depthBlurEnabled</string>

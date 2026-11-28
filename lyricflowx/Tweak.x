@@ -202,6 +202,11 @@ static void LFWatchdogDisarm(void) {
         [self.overlay clear];
         return;
     }
+    // 刚打开「跟随封面取色」：把取色缓存清掉，重新从当前封面取一次
+    if ([LFPreferences shared].followArtworkColor) {
+        self.currentArtworkKey = nil;
+        [self refreshNowPlaying];
+    }
     [self.overlay refreshStyle];
 }
 
@@ -270,9 +275,10 @@ static void LFWatchdogDisarm(void) {
             [s.overlay show];
         }
 
-        // 封面配色（ColorFlow）
+        // 封面配色（只有用户主动开了「跟随封面取色」才做，默认白字，不白白烧 CPU）
         NSData *art = info ? d[(__bridge id)gMRArtwork] : nil;
-        if ([art isKindOfClass:[NSData class]] && art.length) {
+        if ([LFPreferences shared].followArtworkColor &&
+            [art isKindOfClass:[NSData class]] && art.length) {
             NSString *artKey = [NSString stringWithFormat:@"%lu-%@", (unsigned long)art.length, title];
             if (![artKey isEqualToString:s.currentArtworkKey]) {
                 s.currentArtworkKey = artKey;

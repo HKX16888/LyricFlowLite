@@ -8,6 +8,7 @@ static NSString * const kKeyDisplayMode         = @"displayMode";
 static NSString * const kKeyShowTranslation     = @"showTranslation";
 static NSString * const kKeyKaraoke             = @"karaokeWordSweep";
 static NSString * const kKeyDepthBlur           = @"depthBlurEnabled";
+static NSString * const kKeyFollowArtworkColor  = @"followArtworkColor";
 static NSString * const kKeyDuetRightAlign      = @"duetRightAlign";
 static NSString * const kKeyTapLineToSeek       = @"tapLineToSeek";
 static NSString * const kKeyLongPressOffset     = @"longPressOffsetEnabled";
@@ -81,6 +82,11 @@ static void LFPreferencesChangedCallback(CFNotificationCenterRef center, void *o
 
 - (BOOL)depthBlurEnabled {
     return [self boolForKey:kKeyDepthBlur defaultValue:YES];
+}
+
+- (BOOL)followArtworkColor {
+    // 默认关闭：封面取色=每次换歌换一个颜色，用起来像随机
+    return [self boolForKey:kKeyFollowArtworkColor defaultValue:NO];
 }
 
 - (BOOL)duetRightAlign {

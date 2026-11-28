@@ -65,6 +65,8 @@ static NSString *LFStyleName(NSInteger mode) {
         _scroll.showsVerticalScrollIndicator = NO;
         _scroll.showsHorizontalScrollIndicator = NO;
         _scroll.alwaysBounceVertical = YES;
+        _scroll.alwaysBounceHorizontal = NO;
+        _scroll.directionalLockEnabled = YES;   // 起手是纵向就锁纵向，别横着带歪
         _scroll.delegate = self;
         _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
 
@@ -158,6 +160,9 @@ static NSString *LFStyleName(NSInteger mode) {
         y += h;
     }
     _scroll.contentSize = CGSizeMake(width, y);
+    if (_scroll.contentOffset.x != 0) {
+        _scroll.contentOffset = CGPointMake(0, _scroll.contentOffset.y);
+    }
 }
 
 - (void)rebuildRows {
@@ -331,6 +336,14 @@ static NSString *LFStyleName(NSInteger mode) {
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     _userScrolling = YES;
     [self cancelResume];
+}
+
+/// 任何情况下都不许有横向偏移：contentOffset.x 一旦不为 0，整块歌词就整体左移，
+/// 居中会变成偏左、左对齐会直接把开头的字推出屏幕。
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView.contentOffset.x != 0) {
+        scrollView.contentOffset = CGPointMake(0, scrollView.contentOffset.y);
+    }
 }
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
