@@ -1,6 +1,6 @@
 Package: com.danny.lyricflowx
 Name: LyricFlowX 锁屏歌词
-Version: 3.0.0
+Version: 3.1.0
 Architecture: iphoneos-arm64
 Description: 按 LyricFlow 1.4.1 的歌词实现重写：滚动歌词、三种排版（经典居中/对唱左对齐/紧凑居中）、景深模糊、逐字扫光、双语翻译、点行跳转、长按偏移、双指切样式、封面配色。不含插件自带播放器，锁屏底部完整保留 iOS 原生播放器。
 Maintainer: Danny

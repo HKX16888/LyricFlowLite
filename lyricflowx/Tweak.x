@@ -61,6 +61,41 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
     if (gMRGetNowPlayingInfo) gMRGetNowPlayingInfo(q, block);
 }
 
+// ---------- 启动看门狗 ----------
+// 原理：dylib 一加载就写一个「正在启动」标记；等 SpringBoard 真正活下来（锁屏出现 / 开机 35 秒后）
+// 再把它删掉。下次启动如果发现标记还在，说明上一轮没走完就崩了 —— 这时直接不加载任何东西，
+// 让 SpringBoard 干干净净地起来。连续两次都这样，就写一个 disabled 文件彻底停用。
+// 目的只有一个：无论代码写错什么，都不能让你的手机进不了桌面。
+static NSString * const kLFBootMark   = @"/var/mobile/Library/Preferences/.lfx_booting";
+static NSString * const kLFDisabled   = @"/var/mobile/Library/Preferences/.lfx_disabled";
+
+static BOOL LFWatchdogCheckAndArm(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:kLFDisabled]) return YES;     // 已被判定会崩，本次完全不加载
+
+    NSInteger fails = 0;
+    NSString *s = [NSString stringWithContentsOfFile:kLFBootMark
+                                            encoding:NSUTF8StringEncoding
+                                               error:NULL];
+    if (s.length) fails = s.integerValue;
+
+    if (fails >= 2) {
+        [@"1" writeToFile:kLFDisabled atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [fm removeItemAtPath:kLFBootMark error:NULL];
+        return YES;
+    }
+    NSString *n = [NSString stringWithFormat:@"%ld", (long)(fails + 1)];
+    [n writeToFile:kLFBootMark atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    return NO;
+}
+
+static void LFWatchdogDisarm(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSFileManager defaultManager] removeItemAtPath:kLFBootMark error:NULL];
+    });
+}
+
 // ---------- 管理器 ----------
 @interface LFManager : NSObject <LFLyricListViewDelegate>
 
@@ -85,7 +120,7 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
 @property (nonatomic) NSTimeInterval lastCalib;
 
 + (instancetype)shared;
-- (void)start;
+- (void)startIfNeeded;
 - (void)attachOverlayIfNeeded;
 
 @end
@@ -97,6 +132,19 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ instance = [[LFManager alloc] init]; });
     return instance;
+}
+
+/// 只在锁屏真正出现之后调用（viewDidAppear）。绝不在 dylib 加载阶段调用 ——
+/// 那时候 cfprefsd / MediaRemote / 主 runloop 都还没就绪，一阻塞就是 SpringBoard 启动超时。
+- (void)startIfNeeded {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @try {
+            [self start];
+        } @catch (__unused NSException *e) {
+            NSLog(@"[LyricFlowX] start failed: %@", e);
+        }
+    });
 }
 
 - (void)start {
@@ -343,21 +391,39 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
 @interface CSCoverSheetViewController : UIViewController
 @end
 
+%group LFMain
+
 %hook CSCoverSheetViewController
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    [LFManager shared].hostView = self.view;
-    [[LFManager shared] attachOverlayIfNeeded];
+    @try {
+        // 能走到这里说明锁屏已经正常显示 —— 本次启动成功了，撤掉看门狗标记
+        LFWatchdogDisarm();
+        [LFManager shared].hostView = self.view;
+        [[LFManager shared] startIfNeeded];
+        [[LFManager shared] attachOverlayIfNeeded];
+    } @catch (__unused NSException *e) {
+        NSLog(@"[LyricFlowX] viewDidAppear 出错: %@", e);
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
-    [[LFManager shared].overlay hide];
+    @try { [[LFManager shared].overlay hide]; } @catch (__unused NSException *e) {}
 }
 
 %end
 
+%end
+
 %ctor {
-    [[LFManager shared] start];
+    // 看门狗判定本次不该加载 → 一条语句都不执行，SpringBoard 照常启动
+    if (LFWatchdogCheckAndArm()) return;
+
+    %init(LFMain);
+
+    // 兜底：开机后若一直没进锁屏，只要 SpringBoard 活过 40 秒也算启动成功
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ LFWatchdogDisarm(); });
 }

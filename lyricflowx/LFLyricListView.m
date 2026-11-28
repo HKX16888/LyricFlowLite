@@ -53,7 +53,6 @@ static NSString *LFStyleName(NSInteger mode) {
         _scroll.alwaysBounceVertical = YES;
         _scroll.delegate = self;
         _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-        _scroll.panGestureRecognizer.delegate = self;
         [self addSubview:_scroll];
 
         _fadeMask = [CAGradientLayer layer];
@@ -415,24 +414,33 @@ static NSString *LFStyleName(NSInteger mode) {
     }];
 }
 
+#pragma mark - 触摸穿透
+
+/// 只有「当前行上下两行」的范围内接收触摸，其余位置全部穿透给锁屏。
+/// 这样上滑解锁、下拉通知中心、左右切页都不会被这一层挡住。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.05) return nil;
+    if (_activeIndex != NSNotFound && _activeIndex < (NSInteger)_rows.count) {
+        LFLyricRow *row = _rows[_activeIndex];
+        CGFloat centerY = row.frame.origin.y + row.bounds.size.height / 2.0 - _scroll.contentOffset.y;
+        CGFloat band = MAX(64.0, row.bounds.size.height * 2.0);
+        if (fabs(point.y - centerY) <= band) {
+            return [super hitTest:point withEvent:event];
+        }
+    }
+    return nil;
+}
+
 #pragma mark - 手势代理
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     return NO;
 }
 
-/// 拖动歌词只在「当前行上下约 1.6 行」的范围内起手；
-/// 屏幕其他位置的滑动仍然交给系统，不会挡住上滑解锁。
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
-    if (gr == _scroll.panGestureRecognizer) {
-        if (_activeIndex == NSNotFound || _activeIndex >= (NSInteger)_rows.count) return NO;
-        LFLyricRow *row = _rows[_activeIndex];
-        CGFloat centerY = row.frame.origin.y + row.bounds.size.height / 2.0 - _scroll.contentOffset.y;
-        CGFloat band = MAX(56.0, row.bounds.size.height * 1.6);
-        CGFloat y = [gr locationInView:self].y;
-        return fabs(y - centerY) <= band;
-    }
-    return YES;
-}
+/// 注意：这里**不能**去改 _scroll.panGestureRecognizer.delegate。
+/// 那个 delegate 是 UIScrollView 内部自己持有的，换掉会破坏它的手势状态机，
+/// 轻则滚不动，重则整个 SpringBoard 崩掉。
+/// 防误触靠的是 overlay 本身只有屏幕中段 36% 高（见 attachOverlayIfNeeded），
+/// 根本碰不到底部上滑解锁区，所以不需要在这里拦任何手势。
 
 @end
