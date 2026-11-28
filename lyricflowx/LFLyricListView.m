@@ -53,6 +53,7 @@ static NSString *LFStyleName(NSInteger mode) {
         _scroll.alwaysBounceVertical = YES;
         _scroll.delegate = self;
         _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        _scroll.panGestureRecognizer.delegate = self;
         [self addSubview:_scroll];
 
         _fadeMask = [CAGradientLayer layer];
@@ -225,8 +226,10 @@ static NSString *LFStyleName(NSInteger mode) {
     if (idx < 0 || idx >= (NSInteger)_rows.count) return 0;
     LFLyricRow *row = _rows[idx];
     CGFloat y = row.frame.origin.y + row.bounds.size.height / 2.0 - self.bounds.size.height / 2.0;
-    CGFloat maxY = MAX(0, _scroll.contentSize.height - self.bounds.size.height);
-    if (y < 0) y = 0;
+    CGFloat minY = -_scroll.contentInset.top;
+    CGFloat maxY = _scroll.contentSize.height + _scroll.contentInset.bottom - self.bounds.size.height;
+    if (maxY < minY) maxY = minY;
+    if (y < minY) y = minY;
     if (y > maxY) y = maxY;
     return y;
 }
@@ -416,6 +419,20 @@ static NSString *LFStyleName(NSInteger mode) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     return NO;
+}
+
+/// 拖动歌词只在「当前行上下约 1.6 行」的范围内起手；
+/// 屏幕其他位置的滑动仍然交给系统，不会挡住上滑解锁。
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
+    if (gr == _scroll.panGestureRecognizer) {
+        if (_activeIndex == NSNotFound || _activeIndex >= (NSInteger)_rows.count) return NO;
+        LFLyricRow *row = _rows[_activeIndex];
+        CGFloat centerY = row.frame.origin.y + row.bounds.size.height / 2.0 - _scroll.contentOffset.y;
+        CGFloat band = MAX(56.0, row.bounds.size.height * 1.6);
+        CGFloat y = [gr locationInView:self].y;
+        return fabs(y - centerY) <= band;
+    }
+    return YES;
 }
 
 @end
