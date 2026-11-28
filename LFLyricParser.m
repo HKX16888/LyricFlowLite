@@ -73,7 +73,7 @@
         }
         NSString *plain = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         for (NSTextCheckingResult *m in matches) {
-            NSString *tag = [line substringWithRange:[m.range substringWithRange:NSMakeRange(1, m.range.length - 2)]];
+            NSString *tag = [line substringWithRange:[m rangeAtIndex:1]];
             NSTimeInterval t = [self timeFromTag:tag];
             if (t < 0) continue;
             LFLyricLine *ly = [LFLyricLine new];
