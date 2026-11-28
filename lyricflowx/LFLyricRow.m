@@ -2,6 +2,24 @@
 
 static inline CGFloat LFRound(CGFloat v) { return floor(v + 0.5); }
 
+static id LFMakeBlurFilter(CGFloat radius) {
+    Class filterClass = NSClassFromString(@"CAFilter");
+    if (!filterClass) return nil;
+    SEL sel = NSSelectorFromString(@"filterWithName:");
+    if (![filterClass respondsToSelector:sel]) return nil;
+    IMP imp = [filterClass methodForSelector:sel];
+    id (*fn)(id, SEL, NSString *) = (void *)imp;
+    id filter = fn(filterClass, sel, @"gaussianBlur");
+    if (!filter) return nil;
+    @try {
+        [filter setValue:@(radius) forKey:@"inputRadius"];
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+    return filter;
+}
+
+
 @implementation LFLyricRow {
     UIView *_scaleContainer;
     UILabel *_baseLabel;
@@ -28,25 +46,6 @@ static inline CGFloat LFRound(CGFloat v) { return floor(v + 0.5); }
     BOOL _karaokeActive;
     CGFloat _karaokeProgress;
 }
-
-static id LFMakeBlurFilter(CGFloat radius) {
-    Class filterClass = NSClassFromString(@"CAFilter");
-    if (!filterClass) return nil;
-    SEL sel = NSSelectorFromString(@"filterWithName:");
-    if (![filterClass respondsToSelector:sel]) return nil;
-    IMP imp = [filterClass methodForSelector:sel];
-    id (*fn)(id, SEL, NSString *) = (void *)imp;
-    id filter = fn(filterClass, sel, @"gaussianBlur");
-    if (!filter) return nil;
-    @try {
-        [filter setValue:@(radius) forKey:@"inputRadius"];
-    } @catch (__unused NSException *e) {
-        return nil;
-    }
-    return filter;
-}
-
-@implementation LFLyricRow
 
 - (instancetype)initWithLine:(LFLyricLine *)line rowIndex:(NSInteger)rowIndex {
     if ((self = [super initWithFrame:CGRectZero])) {
@@ -295,15 +294,21 @@ static id LFMakeBlurFilter(CGFloat radius) {
     if (filtersUnavailable) return;
 
     if (radius <= 0.05) {
-        _scaleContainer.layer.filters = nil;
-        _scaleContainer.layer.shouldRasterize = NO;
+        @try {
+            _scaleContainer.layer.filters = nil;
+            _scaleContainer.layer.shouldRasterize = NO;
+        } @catch (__unused NSException *e) {}
         return;
     }
     id filter = LFMakeBlurFilter(radius);
     if (!filter) { filtersUnavailable = YES; return; }
-    _scaleContainer.layer.filters = @[filter];
-    _scaleContainer.layer.shouldRasterize = YES;
-    _scaleContainer.layer.rasterizationScale = [UIScreen mainScreen].scale;
+    @try {
+        _scaleContainer.layer.filters = @[filter];
+        _scaleContainer.layer.shouldRasterize = YES;
+        _scaleContainer.layer.rasterizationScale = [UIScreen mainScreen].scale;
+    } @catch (__unused NSException *e) {
+        filtersUnavailable = YES;
+    }
 }
 
 #pragma mark - 卡拉OK
