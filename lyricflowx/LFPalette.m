@@ -50,10 +50,8 @@ static void LFRGBToHSV(CGFloat r, CGFloat g, CGFloat b,
     CGContextRelease(ctx);
 
     CGFloat bestScore = -1, bestH = 0, bestS = 0, bestV = 0;
-    CGFloat sumR = 0, sumG = 0, sumB = 0;
     for (size_t i = 0; i < side * side; i++) {
         CGFloat r = buf[i * 4] / 255.0, g = buf[i * 4 + 1] / 255.0, b = buf[i * 4 + 2] / 255.0;
-        sumR += r; sumG += g; sumB += b;
         CGFloat h, s, v;
         LFRGBToHSV(r, g, b, &h, &s, &v);
         // 偏好「有颜色、不过暗、不过曝」的像素
