@@ -31,10 +31,26 @@
 
 + (NSString *)simplifiedString:(NSString *)string {
     if (!string.length) return string;
-    NSMutableString *m = [string mutableCopy];
-    CFStringTransform((__bridge CFMutableStringRef)m, NULL,
-                      CFSTR("Traditional-Simplified"), false);
-    return [m copy];
+    @try {
+        // 先剔掉孤立代理、U+FFFC/U+FFFD 和 C0/C1 控制字符：
+        // 内嵌 ID3 的本地 mp3（DJ 版这类最常见）经播放器上报后，标题里经常夹这些字符。
+        // 它们进 CFStringTransform 没有意义，进 URL 则直接让 URLWithString 返回 nil。
+        NSMutableString *clean = [NSMutableString stringWithCapacity:string.length];
+        for (NSUInteger i = 0; i < string.length; i++) {
+            unichar c = [string characterAtIndex:i];
+            if (c == 0xFFFC || c == 0xFFFD) continue;
+            if (c >= 0xD800 && c <= 0xDFFF) continue;
+            if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)) continue;
+            [clean appendFormat:@"%C", c];
+        }
+        NSMutableString *m = [clean mutableCopy];
+        CFStringTransform((__bridge CFMutableStringRef)m, NULL,
+                          CFSTR("Traditional-Simplified"), false);
+        return [m copy];
+    } @catch (NSException *e) {
+        NSLog(@"[LyricFlowX] 繁简转换异常，用原文: %@", e);
+        return string;
+    }
 }
 
 + (BOOL)containsTraditionalChinese:(NSString *)string {
