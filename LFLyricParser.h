@@ -1,0 +1,39 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// 单个逐字片段（卡拉OK用）
+@interface LFLyricWord : NSObject
+@property (nonatomic) NSTimeInterval time;   // 相对该行的起始时间（秒）
+@property (nonatomic) NSTimeInterval duration;
+@property (nonatomic, copy) NSString *text;
+@end
+
+/// 一行歌词
+@interface LFLyricLine : NSObject
+@property (nonatomic) NSTimeInterval time;      // 绝对起始时间（秒）
+@property (nonatomic, copy) NSString *text;     // 本行文本（已去掉逐字标记）
+@property (nonatomic, copy, nullable) NSString *translation; // 翻译
+@property (nonatomic, copy) NSArray<LFLyricWord *> *words;   // 逐字时间轴（可为空）
+@end
+
+/// 整首歌词
+@interface LFLyricTrack : NSObject
+@property (nonatomic, copy) NSArray<LFLyricLine *> *lines;
+
+/// 给定播放时间，返回当前应高亮的行下标（无匹配返回 NSNotFound）
+- (NSInteger)indexForTime:(NSTimeInterval)t;
+@end
+
+/// 歌词解析器：自动识别 LRC / TTML / YRC / QRC / 纯文本
+@interface LFLyricParser : NSObject
+
+/// 主入口：从任意歌词字符串解析（自动识别格式）
++ (nullable LFLyricTrack *)parse:(NSString *)raw;
+
+/// 把 "mm:ss.xx" 或 "mm:ss" 解析成秒
++ (NSTimeInterval)timeFromTag:(NSString *)tag;
+
+@end
+
+NS_ASSUME_NONNULL_END
