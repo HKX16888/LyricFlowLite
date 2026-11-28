@@ -1,8 +1,8 @@
 Package: com.danny.lyricflowlite
 Name: LyricFlowLite 锁屏歌词
-Version: 2.0.0
+Version: 2.1.0
 Architecture: iphoneos-arm64
-Description: iOS 17 原生播放器 + 悬浮锁屏歌词（精简重写版）。保留苹果自带锁屏播放器，歌词悬浮于表层；支持逐字卡拉OK、双语翻译、长按偏移（可开关）、歌词搜索繁转简。
+Description: 只做锁屏歌词，不碰系统播放器。保留苹果原生 Now Playing，歌词悬浮在屏幕中部；本地时间轴推算播放进度（修复歌词不滚动），支持逐字卡拉OK、双语翻译、长按偏移、繁转简。
 Maintainer: Danny (rewritten)
 Author: Danny (rewritten)
 Section: Tweaks

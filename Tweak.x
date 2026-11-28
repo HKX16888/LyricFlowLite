@@ -1,5 +1,7 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <notify.h>
+#import <math.h>
 #import <dlfcn.h>
 #import "LFPreferences.h"
 #import "LFLyricParser.h"
@@ -25,14 +27,23 @@ static CFStringRef LFMRString(const char *sym, void *handle) {
 static void LFLoadMediaRemote(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        // 兜底：这些 key 的字符串内容与符号名相同，dlsym 失败时直接用字面量，
+        // 避免出现 gMRTitle == NULL 时用 nil 去下标字典（会抛异常）。
+        gMRTitle = CFSTR("kMRMediaRemoteNowPlayingInfoTitle");
+        gMRArtist = CFSTR("kMRMediaRemoteNowPlayingInfoArtist");
+        gMRDuration = CFSTR("kMRMediaRemoteNowPlayingInfoDuration");
+        gMRElapsed = CFSTR("kMRMediaRemoteNowPlayingInfoElapsedTime");
+        gMRPlaybackRate = CFSTR("kMRMediaRemoteNowPlayingInfoPlaybackRate");
+
         void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
         if (!h) return;
         gMRGetNowPlayingInfo = (void (*)(dispatch_queue_t, void (^)(CFDictionaryRef)))dlsym(h, "MRMediaRemoteGetNowPlayingInfo");
-        gMRTitle = LFMRString("kMRMediaRemoteNowPlayingInfoTitle", h);
-        gMRArtist = LFMRString("kMRMediaRemoteNowPlayingInfoArtist", h);
-        gMRDuration = LFMRString("kMRMediaRemoteNowPlayingInfoDuration", h);
-        gMRElapsed = LFMRString("kMRMediaRemoteNowPlayingInfoElapsedTime", h);
-        gMRPlaybackRate = LFMRString("kMRMediaRemoteNowPlayingInfoPlaybackRate", h);
+        CFStringRef v = NULL;
+        if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoTitle", h))) gMRTitle = v;
+        if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoArtist", h))) gMRArtist = v;
+        if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoDuration", h))) gMRDuration = v;
+        if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoElapsedTime", h))) gMRElapsed = v;
+        if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoPlaybackRate", h))) gMRPlaybackRate = v;
         CFStringRef *n = (CFStringRef *)dlsym(h, "kMRMediaRemoteNowPlayingInfoDidChangeNotification");
         gMRNotifInfoDidChange = n ? (__bridge NSString *)(*n) : nil;
         CFStringRef *n2 = (CFStringRef *)dlsym(h, "kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification");
@@ -59,6 +70,14 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
 @property (nonatomic) NSTimeInterval currentOffset;
 @property (nonatomic, copy) NSString *currentTrackKey;
 @property (nonatomic) BOOL playing;
+
+// 本地时间轴：MediaRemote 的 ElapsedTime 只在上报那一刻有效，
+// 第三方 App 播放中不会持续更新，因此必须自己用「基准点 + 速率」推算。
+@property (nonatomic) NSTimeInterval baseElapsed;
+@property (nonatomic) NSTimeInterval baseStamp;
+@property (nonatomic) double baseRate;
+@property (nonatomic) BOOL hasBase;
+@property (nonatomic) NSTimeInterval lastCalib;
 
 + (instancetype)shared;
 - (void)start;
@@ -91,10 +110,32 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
         [[LFManager shared] prefsDidChange];
     };
 
-    // 定时推进（0.5s 一次，仅本地查询 MediaRemote，开销极小）
-    self.timer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(timerTick)
+    // 定时推进
+    // 0.1s 一次：歌词行切换（0.3s 动画）与逐字卡拉OK 都靠它驱动，
+    // 不再依赖 MediaRemote 的实时回报（那里拿不到连续进度）。
+    self.timer = [NSTimer timerWithTimeInterval:0.1 target:self selector:@selector(timerTick)
                                        userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+
+#pragma mark - 本地时间轴
+
+/// 当前估算播放进度（秒）
+- (NSTimeInterval)estimatedElapsed {
+    if (!self.hasBase) return 0;
+    NSTimeInterval now = CACurrentMediaTime();
+    NSTimeInterval e = self.baseElapsed + (now - self.baseStamp) * self.baseRate;
+    if (self.currentDuration > 1.0 && e > self.currentDuration) e = self.currentDuration;
+    return e < 0 ? 0 : e;
+}
+
+/// 用 MediaRemote 的一次采样重新对齐基准点
+- (void)rebaseElapsed:(NSTimeInterval)elapsed rate:(double)rate {
+    self.baseElapsed = elapsed;
+    self.baseStamp = CACurrentMediaTime();
+    self.baseRate = (rate > 0.01) ? 1.0 : 0.0;
+    self.hasBase = YES;
+    self.playing = (rate > 0.01);
 }
 
 - (void)prefsDidChange {
@@ -140,11 +181,19 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
             weakSelf.overlay.currentOffset = weakSelf.currentOffset;
 
             if (changed) {
+                // 换歌：重设时间轴基准点，进度归零重算
+                NSNumber *el = info ? d[(__bridge id)gMRElapsed] : nil;
+                NSNumber *rt = info ? d[(__bridge id)gMRPlaybackRate] : nil;
+                [weakSelf rebaseElapsed:(el ? el.doubleValue : 0)
+                                   rate:(rt ? rt.doubleValue : 1.0)];
+                weakSelf.lastCalib = CACurrentMediaTime();
+
                 // 曲目变化：重新获取歌词
                 [[LFLyricFetcher shared] fetchLyricsForTitle:title artist:artist duration:duration
                                                    completion:^(LFLyricTrack *t, NSError *e) {
                     if ([title isEqualToString:weakSelf.currentTitle]) {
                         [weakSelf.overlay setLyricTrack:t];
+                        [weakSelf.overlay updateAtTime:[weakSelf estimatedElapsed] + weakSelf.currentOffset];
                     }
                 }];
             } else {
@@ -189,19 +238,49 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
 
 - (void)timerTick {
     if (![LFPreferences shared].enabled) return;
-    if (!self.currentTitle.length) return;
-    if (self.overlay.alpha < 0.05) return;
+
+    // 还没拿到歌名就主动去问一次（不能只靠通知，SpringBoard 里有通知不触发的情况）
+    // 注意节流：timer 是 0.1s，这里最多 1 秒问一次 MediaRemote，否则会拖死主线程
+    if (!self.currentTitle.length) {
+        NSTimeInterval now0 = CACurrentMediaTime();
+        if (now0 - self.lastCalib < 1.0) return;
+        self.lastCalib = now0;
+        [self refreshNowPlaying];
+        return;
+    }
+    if (!self.hasBase) return;
+
+    // 1) 用本地推算的时间喂 UI（这是歌词能连续滚动的关键）
+    [self.overlay setPlaying:self.playing];
+    [self.overlay updateAtTime:[self estimatedElapsed] + self.currentOffset];
+
+    // 2) 每 2 秒向 MediaRemote 采样一次，只用来纠偏
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now - self.lastCalib < 2.0) return;
+    self.lastCalib = now;
 
     __weak typeof(self) weakSelf = self;
-    LFMRFetch(dispatch_get_main_queue(), ^(CFDictionaryRef info) {
+    LFMRFetch(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^(CFDictionaryRef info) {
         if (!info) return;
         NSDictionary *d = (__bridge NSDictionary *)info;
-        NSNumber *elapsed = d[(__bridge id)gMRElapsed];
-        NSNumber *rate = d[(__bridge id)gMRPlaybackRate];
-        weakSelf.playing = (rate.doubleValue > 0);
-        [weakSelf.overlay setPlaying:weakSelf.playing];
-        NSTimeInterval t = elapsed ? elapsed.doubleValue : 0;
-        [weakSelf.overlay updateAtTime:(t + weakSelf.currentOffset)];
+        NSNumber *el = d[(__bridge id)gMRElapsed];
+        NSNumber *rt = d[(__bridge id)gMRPlaybackRate];
+        NSTimeInterval mrElapsed = el ? el.doubleValue : 0;
+        double mrRate = rt ? rt.doubleValue : 1.0;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) s = weakSelf;
+            if (!s) return;
+            BOOL rateChanged = ((mrRate > 0.01) != s.playing);
+            NSTimeInterval drift = mrElapsed - [s estimatedElapsed];
+            // 偏差超过 0.6 秒（seek / 暂停后恢复）或播放状态变了，才重新对齐，
+            // 否则保留本地插值，避免每 2 秒画面跳一下。
+            if (rateChanged || fabs(drift) > 0.6) {
+                [s rebaseElapsed:mrElapsed rate:mrRate];
+                [s.overlay setPlaying:s.playing];
+                [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
+            }
+        });
     });
 }
 
