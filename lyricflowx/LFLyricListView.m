@@ -347,7 +347,7 @@ static NSString *LFStyleName(NSInteger mode) {
 
 #pragma mark - HUD / Toast
 
-- (UIVisualEffectView *)capsuleWithLabel:(UILabel **)outLabel {
+- (UIVisualEffectView *)capsuleWithLabel:(UILabel * __strong *)outLabel {
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
     UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:blur];
     v.layer.cornerRadius = 16;
@@ -404,9 +404,11 @@ static NSString *LFStyleName(NSInteger mode) {
     [_toastTimer invalidate];
     _toast.alpha = 0;
     [UIView animateWithDuration:0.18 animations:^{ self->_toast.alpha = 1; }];
-    __weak typeof(self) weakSelf = self;
+    typeof(self) strongSelf = self;
     _toastTimer = [NSTimer scheduledTimerWithTimeInterval:1.4 repeats:NO block:^(NSTimer *t) {
-        [UIView animateWithDuration:0.25 animations:^{ weakSelf->_toast.alpha = 0; }];
+        typeof(strongSelf) s = strongSelf;
+        if (!s) return;
+        [UIView animateWithDuration:0.25 animations:^{ s->_toast.alpha = 0; }];
     }];
 }
 
