@@ -296,6 +296,24 @@ static const NSInteger kLFMaxRows = 500;
     if (self.alpha < 0.98) {
         [UIView animateWithDuration:0.25 animations:^{ self.alpha = 1; }];
     }
+
+    if (_activeIndex != NSNotFound && _activeIndex < (NSInteger)_rows.count) {
+        // 不可见期间 updateAtTime 只记索引不刷样式（省 CPU），所以这里必须无动画重刷一遍，
+        // 否则刚重建的行会以默认 alpha=1 全部亮着。
+        _lastAppliedIndex = NSNotFound;
+        [self applyActiveIndexAnimated:NO];
+
+        // 画面位置和当前行差得多（解锁后回锁屏、系统重建层级）：
+        // 直接对齐，不要从旧 contentOffset 慢慢插值过去。
+        // 慢慢滚的观感就是「歌词还停在上次那个进度，然后才一点点追上来」。
+        // 用户正在手动拨歌词（_userScrolling）时不动，别抢他的手势。
+        if (!_userScrolling) {
+            CGFloat target = [self offsetForRow:_activeIndex];
+            if (fabs(_scroll.contentOffset.y - target) > self.bounds.size.height * 0.6) {
+                [self snapToActive];
+            }
+        }
+    }
     _link.paused = NO;
 }
 
@@ -359,6 +377,15 @@ static const NSInteger kLFMaxRows = 500;
     // 每帧都刷一次距离（行内部有 diff，值没变就不动），
     // 这样即使播放器上报的时间跳变，也不会出现"一堆行都亮着"的错乱。
     _activeIndex = idx;
+
+    // 不在锁屏上（解锁后在桌面 / 锁屏还没出现）时只记索引，不刷样式。
+    // 每 0.1 秒给几十行算衰减、按需挂高斯模糊，在后台纯属白烧 CPU 和电量。
+    // 回到可见时 show 会强制重刷一遍，所以不会漏。
+    if (self.window == nil || self.alpha < 0.05) {
+        _lastAppliedIndex = NSNotFound;
+        return;
+    }
+
     [self applyActiveIndexAnimated:(idx != _lastAppliedIndex)];
     _lastAppliedIndex = idx;
 
@@ -369,7 +396,7 @@ static const NSInteger kLFMaxRows = 500;
                         mode:[self mode]
                        prefs:[LFPreferences shared]];
 
-    if (_link.paused && self.alpha > 0.05) _link.paused = NO;
+    if (_link.paused && self.window && self.alpha > 0.05) _link.paused = NO;
 }
 
 - (void)applyActiveIndexAnimated:(BOOL)animated {

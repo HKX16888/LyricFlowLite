@@ -341,6 +341,11 @@ static void LFCheckInflight(void) {
 - (void)markInflight:(NSString *)key;
 - (void)timerTickInner;
 
+/// MediaRemote 上报的 elapsed 是否「真的推进了」。
+/// 三方播放器基本是「一首歌只在开始时报一次」，之后系统里一直缓存同一个旧值。
+/// 拿缓存值去纠偏＝把本地时间轴往回拉，这正是「解锁回来歌词停在上次进度」的成因。
+- (BOOL)mrElapsedIsFresh:(NSTimeInterval)e;
+
 @end
 
 @implementation LFManager
@@ -398,7 +403,12 @@ static void LFCheckInflight(void) {
     if (!self.hasBase) return 0;
     NSTimeInterval now = CACurrentMediaTime();
     NSTimeInterval e = self.baseElapsed + (now - self.baseStamp) * self.baseRate;
-    if (self.currentDuration > 1.0 && e > self.currentDuration) e = self.currentDuration;
+    // 时长只用来兜「跑到歌末之后」这一种情况，而且必须留余量。
+    // 三方 App 上报的 duration 经常是错的（试听版 / 带广告 / 报的是单曲时长），
+    // 无条件按它截断会让时间轴卡死在某个位置 —— 又是一种「歌词不走了」。
+    if (self.currentDuration > 15.0 && e > self.currentDuration + 3.0) {
+        e = self.currentDuration + 3.0;
+    }
     return e < 0 ? 0 : e;
 }
 
@@ -408,6 +418,18 @@ static void LFCheckInflight(void) {
     self.baseRate = (rate > 0.01) ? 1.0 : 0.0;
     self.hasBase = YES;
     self.playing = (rate > 0.01);
+}
+
+/// 见头文件说明。这是「解锁回来歌词不准」的核心判据。
+- (BOOL)mrElapsedIsFresh:(NSTimeInterval)e {
+    // 第一次读到，没有比较基准 —— 先接受，否则刚启动时永远对不上。
+    if (!self.hasLastMR) return YES;
+    // 比上次读到的推进了（>0.25s）：是真值，可以用来校准。
+    if (fabs(e - self.lastMRElapsed) > 0.25) return YES;
+    // 和上次一模一样：缓存里的旧值。不能用 —— 用了就是把时间往回拉。
+    // 无脑纠偏的后果：解锁几十秒后回来，歌词先是停在解锁那个进度，
+    // 再从那里继续走，一眼就落后；只有「暂停再播放」（会强制重新上报）才恢复。
+    return NO;
 }
 
 - (void)prefsDidChange {
@@ -464,7 +486,7 @@ static void LFCheckInflight(void) {
         NSNumber *durNum = info ? d[(__bridge id)gMRDuration] : nil;
         NSNumber *elNum  = info ? d[(__bridge id)gMRElapsed]  : nil;
         NSNumber *rtNum  = info ? d[(__bridge id)gMRPlaybackRate] : nil;
-        NSTimeInterval duration = durNum ? durNum.doubleValue : 0;
+        NSTimeInterval duration = [durNum isKindOfClass:[NSNumber class]] ? durNum.doubleValue : 0;
 
         if ([title isEqualToString:s.currentTitle]) {
             // ---------- 同一首歌 ----------
@@ -477,13 +499,22 @@ static void LFCheckInflight(void) {
             // 酷狗的歌手是后补的（先报标题、再补歌手），如果这里跟着变 key，
             // 就会被自己判成「歌词不属于这首歌」，于是反复重取 —— 又是一轮闪。
 
-            // 只有「进度被明显拖动」才重新对齐，否则完全交给本地时间轴
-            if (elNum && s.hasBase) {
+            // 只有「进度被明显拖动」才重新对齐，否则完全交给本地时间轴。
+            //
+            // 关键：这里必须先确认 elapsed 是「推进过的真值」。
+            // 解锁几十秒再回锁屏会走到这里（viewDidAppear → attachOverlayIfNeeded
+            // → refreshNowPlaying），而 MediaRemote 里放的往往还是解锁前那次上报的
+            // 缓存值。原来的写法只看「差值 > 1.5s」，于是几十秒的差值把本地时间轴
+            // 硬拉回旧值 —— 你看到的「歌词还是上次的进度，然后从那里继续走」。
+            if ([elNum isKindOfClass:[NSNumber class]] && s.hasBase) {
                 NSTimeInterval e = elNum.doubleValue;
-                if (fabs(e - [s estimatedElapsed]) > 1.5) {
-                    [s rebaseElapsed:e rate:(rtNum ? rtNum.doubleValue : 1.0)];
+                if ([s mrElapsedIsFresh:e]) {
                     s.lastMRElapsed = e;
                     s.hasLastMR = YES;
+                    if (fabs(e - [s estimatedElapsed]) > 1.5) {
+                        double r = [rtNum isKindOfClass:[NSNumber class]] ? rtNum.doubleValue : 1.0;
+                        [s rebaseElapsed:e rate:r];
+                    }
                 }
             }
             [s.overlay show];
@@ -496,8 +527,8 @@ static void LFCheckInflight(void) {
                 s.pendingTitle    = title;
                 s.pendingArtist   = artist;
                 s.pendingDuration = duration;
-                s.pendingElapsed  = elNum ? elNum.doubleValue : 0;
-                s.pendingRate     = rtNum ? rtNum.doubleValue : 1.0;
+                s.pendingElapsed  = [elNum isKindOfClass:[NSNumber class]] ? elNum.doubleValue : 0;
+                s.pendingRate     = [rtNum isKindOfClass:[NSNumber class]] ? rtNum.doubleValue : 1.0;
                 s.pendingSince    = nowP;
                 s.hasPendingTransition = YES;
                 LFTrace("pending: %s", title.UTF8String);
@@ -770,32 +801,41 @@ static void LFCheckInflight(void) {
         NSDictionary *d = (__bridge NSDictionary *)info;
         NSNumber *el = d[(__bridge id)gMRElapsed];
         NSNumber *rt = d[(__bridge id)gMRPlaybackRate];
-        NSTimeInterval mrElapsed = el ? el.doubleValue : 0;
-        double mrRate = rt ? rt.doubleValue : 1.0;
+        BOOL hasElapsed = [el isKindOfClass:[NSNumber class]];
+        BOOL hasRate    = [rt isKindOfClass:[NSNumber class]];
+        NSTimeInterval mrElapsed = hasElapsed ? el.doubleValue : 0;
+        double mrRate = hasRate ? rt.doubleValue : 0;
 
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) s = weakSelf;
             if (!s) return;
 
-            BOOL nowPlaying = (mrRate > 0.01);
-            if (nowPlaying != s.playing) {
-                [s rebaseElapsed:mrElapsed rate:mrRate];
+            // 「推进过的」才算真值；一模一样的就是缓存，绝不拿来校准。
+            BOOL fresh = hasElapsed && [s mrElapsedIsFresh:mrElapsed];
+            if (fresh) {
                 s.lastMRElapsed = mrElapsed;
                 s.hasLastMR = YES;
-                [s.overlay setPlaying:s.playing];
-                [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
-                return;
             }
 
-            // elapsed 和上次一模一样 → 这是缓存里的过期值。
-            // 拿它纠偏会把时间每秒往回拉一次，歌词就"走着走着停住"，所以直接忽略。
-            if (s.hasLastMR && fabs(mrElapsed - s.lastMRElapsed) < 0.25) return;
+            // 播放状态：只有播放器明确给出 rate 才改。
+            // 字段缺失时保持原状态 —— 三方 App 在解锁 / 切后台后经常整段不上报 rate，
+            // 旧代码把「缺字段」当成 0，于是判成暂停，时间轴就地冻结，
+            // 回到锁屏后再从冻结处继续走，自然就落后了。
+            if (hasRate) {
+                BOOL nowPlaying = (mrRate > 0.01);
+                if (nowPlaying != s.playing) {
+                    // 暂停：钉在本地算出的此刻；恢复：有真值就用真值对齐，
+                    // 没有就接着本地时间走 —— 任何情况下都不往回拉。
+                    NSTimeInterval anchor = fresh ? mrElapsed : [s estimatedElapsed];
+                    [s rebaseElapsed:anchor rate:(nowPlaying ? 1.0 : 0.0)];
+                    [s.overlay setPlaying:s.playing];
+                    [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
+                    return;
+                }
+            }
 
-            s.lastMRElapsed = mrElapsed;
-            s.hasLastMR = YES;
-
-            if (fabs(mrElapsed - [s estimatedElapsed]) > 0.8) {
-                [s rebaseElapsed:mrElapsed rate:mrRate];
+            if (fresh && s.playing && fabs(mrElapsed - [s estimatedElapsed]) > 0.8) {
+                [s rebaseElapsed:mrElapsed rate:1.0];
                 [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
             }
         });
