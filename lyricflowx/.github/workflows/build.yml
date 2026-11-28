@@ -1,0 +1,38 @@
+name: Build LyricFlowX
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+
+      - name: Fix Preferences framework tbd
+        run: |
+          SDK=$(ls -d $THEOS/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -1)
+          echo "using SDK: $SDK"
+          PF="$SDK/System/Library/PrivateFrameworks/Preferences.framework"
+          mkdir -p "$PF"
+          curl -sL -o "$PF/Preferences.tbd" \
+            "https://raw.githubusercontent.com/theos/sdks/master/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks/Preferences.framework/Preferences.tbd"
+          ls -la "$PF"
+
+      - name: Build package
+        run: |
+          make clean
+          make package FINALPACKAGE=1
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: LyricFlowX-deb
+          path: packages/*.deb
+          if-no-files-found: error
