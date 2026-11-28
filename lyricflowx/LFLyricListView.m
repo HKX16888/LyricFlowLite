@@ -11,6 +11,10 @@ static NSString *LFStyleName(NSInteger mode) {
     }
 }
 
+/// 一首歌最多铺这么多行。正常歌曲 60~150 行，500 行已经是极端长歌词/合并版；
+/// 真遇到几千行（某些 LRC 把副歌重复几百遍），铺满视图会直接把 SpringBoard 拖死。
+static const NSInteger kLFMaxRows = 500;
+
 @interface LFLyricListView () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 
 /// 不滚动的容器：渐变遮罩挂在它身上。
@@ -170,7 +174,9 @@ static NSString *LFStyleName(NSInteger mode) {
     [_rows removeAllObjects];
 
     NSArray<LFLyricLine *> *lines = _track.lines;
-    for (NSInteger i = 0; i < (NSInteger)lines.count; i++) {
+    NSInteger n = (NSInteger)lines.count;
+    if (n > kLFMaxRows) n = kLFMaxRows;      // 安全阀：绝不铺出几千行
+    for (NSInteger i = 0; i < n; i++) {
         LFLyricRow *row = [[LFLyricRow alloc] initWithLine:lines[i] rowIndex:i];
         [_scroll addSubview:row];
         [_rows addObject:row];
@@ -181,15 +187,21 @@ static NSString *LFStyleName(NSInteger mode) {
 #pragma mark - 数据
 
 - (void)setLyricTrack:(LFLyricTrack *)track {
-    _track = track;
-    _activeIndex = NSNotFound;
-    _userScrolling = NO;
-    if (!track.lines.count) {
+    @try {
+        _track = track;
+        _activeIndex = NSNotFound;
+        _userScrolling = NO;
+        if (!track.lines.count) {
+            [self clear];
+            return;
+        }
+        [self rebuildRows];
+        [self show];
+    } @catch (NSException *e) {
+        // 任何异常都在这里终止，绝不让它冒到 SpringBoard 顶层（那等于直接注销）
+        NSLog(@"[LyricFlowX] 歌词渲染异常: %@", e);
         [self clear];
-        return;
     }
-    [self rebuildRows];
-    [self show];
 }
 
 - (void)clear {
@@ -266,7 +278,11 @@ static NSString *LFStyleName(NSInteger mode) {
     if (!_track.lines.count || !_rows.count) return;
 
     NSInteger idx = [_track indexForTime:time];
-    if (idx < 0) idx = 0;
+    if (idx == NSNotFound || idx < 0) idx = 0;
+    // 行数可能因为安全阀被截断，两个数组都要挡一下，绝不能越界取 line
+    NSInteger maxIdx = MIN((NSInteger)_rows.count, (NSInteger)_track.lines.count) - 1;
+    if (maxIdx < 0) return;
+    if (idx > maxIdx) idx = maxIdx;
     if (idx >= (NSInteger)_rows.count) idx = (NSInteger)_rows.count - 1;
 
     // 每帧都刷一次距离（行内部有 diff，值没变就不动），
@@ -288,8 +304,18 @@ static NSString *LFStyleName(NSInteger mode) {
 - (void)applyActiveIndexAnimated:(BOOL)animated {
     NSInteger active = _activeIndex;
     if (active == NSNotFound) active = 0;
-    for (NSInteger i = 0; i < (NSInteger)_rows.count; i++) {
+    NSInteger n = (NSInteger)_rows.count;
+    for (NSInteger i = 0; i < n; i++) {
         NSInteger d = i - active;
+        // 只处理当前行上下 10 行：更远的行本来就在遮罩外看不见，
+        // 却要每帧算一次衰减、并且各自挂一个 CAFilter 高斯模糊。
+        // 一首 500 行的长歌词 = 500 个滤镜，内存+GPU 一起炸，
+        // 表现就是「特定一首歌必定无限注销」。
+        if (labs((long)d) > 10) {
+            [_rows[i] setCollapsed:YES];
+            continue;
+        }
+        [_rows[i] setCollapsed:NO];
         BOOL near = labs((long)d) <= 2;
         [_rows[i] updateDistance:d mode:[self mode] prefs:[LFPreferences shared]
                         animated:(animated && near)];

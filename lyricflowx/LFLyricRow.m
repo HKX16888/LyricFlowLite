@@ -51,6 +51,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
     BOOL _karaokeActive;
     CGFloat _karaokeProgress;
+    BOOL _collapsed;
 }
 
 - (instancetype)initWithLine:(LFLyricLine *)line rowIndex:(NSInteger)rowIndex {
@@ -424,6 +425,20 @@ static id LFMakeBlurFilter(CGFloat radius) {
 - (void)invalidateDistanceCache {
     _hasDistance = NO;
     _lastDistance = NSNotFound;
+}
+
+- (void)setCollapsed:(BOOL)collapsed {
+    if (_collapsed == collapsed) return;
+    _collapsed = collapsed;
+    if (collapsed) {
+        _scaleContainer.alpha = 0;
+        [self applyBlurRadius:0];    // 真的把 CAFilter 放掉，不是只设 0
+        _lastDistance = 999;
+        _hasDistance = YES;
+    } else {
+        _hasDistance = NO;
+        _lastDistance = NSNotFound;
+    }
 }
 
 @end

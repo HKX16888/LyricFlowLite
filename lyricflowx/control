@@ -1,8 +1,8 @@
 Package: com.danny.lyricflowx
 Name: LyricFlowX 锁屏歌词
-Version: 3.4.0
+Version: 3.4.1
 Architecture: iphoneos-arm64
-Description: 按 LyricFlow 1.4.1 的歌词实现重写：滚动歌词、三种排版（居中景深模糊/左对齐卡拉OK双语/ColorFlow）、景深模糊、逐字扫光、双语翻译、单指左右滑切样式、点行跳转、长按偏移。不含插件自带播放器，底部保留 iOS 原生播放器。3.3.0 修歌词滚几十秒被遮罩裁没；3.4.0 修歌词横向漂移（居中变偏左/左对齐掉字），歌词颜色默认改纯白。
+Description: 按 LyricFlow 1.4.1 的歌词实现重写：滚动歌词、三种排版（居中景深模糊/左对齐卡拉OK双语/ColorFlow）、景深模糊、逐字扫光、双语翻译、单指左右滑切样式、点行跳转、长按偏移。不含插件自带播放器，底部保留 iOS 原生播放器。3.3.0 修歌词被遮罩裁没；3.4.0 修横向漂移+颜色改纯白；3.4.1 修长歌词把 SpringBoard 拖死导致的无限注销（行数/滤镜/异常三重加固 + 崩溃自愈）。
 Maintainer: Danny
 Author: Danny
 Section: Tweaks

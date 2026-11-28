@@ -218,7 +218,19 @@
 - (NSString *)cachePathForKey:(NSString *)key {
     NSString *dir = @"/var/mobile/Library/Caches/LyricFlowLite";
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.lrc", key]];
+    // 歌名里带 "/"（如 "AC/DC"）会被当路径分隔符，写到一个不存在的子目录 → 缓存永远写不进去，
+    // 每次播放都重新联网。统一洗成下划线。
+    NSMutableString *safe = [NSMutableString string];
+    NSUInteger maxLen = MIN(key.length, (NSUInteger)120);
+    for (NSUInteger i = 0; i < maxLen; i++) {
+        unichar c = [key characterAtIndex:i];
+        if (c == '/' || c == ':' || c == '\\' || c == '?' || c == '*' || c == '\0') {
+            [safe appendString:@"_"];
+        } else {
+            [safe appendFormat:@"%C", c];
+        }
+    }
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.lrc", safe]];
 }
 
 - (void)saveCache:(LFLyricTrack *)track forKey:(NSString *)key {

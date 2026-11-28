@@ -47,6 +47,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 丢掉「上次已应用的透明度/缩放」缓存，下一次 updateDistance 必定重刷
 - (void)invalidateDistanceCache;
 
+/// 远离当前行时彻底「收起来」：透明 + 释放高斯模糊滤镜（CAFilter 很贵，
+/// 一首 500 行的歌全挂着滤镜会把 SpringBoard 内存和 GPU 一起拖死）。
+- (void)setCollapsed:(BOOL)collapsed;
+
 @end
 
 NS_ASSUME_NONNULL_END

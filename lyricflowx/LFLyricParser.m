@@ -29,6 +29,34 @@
 
 @implementation LFLyricParser
 
+/// 极端歌词的保险丝。
+/// 见过的问题数据：同一句副歌被打上几百个时间标签、单行文本是整段 JSON、
+/// 同一个时间点重复几百行。这些都会让上层铺出几百上千个 UIView + CAFilter，
+/// 直接把 SpringBoard 拖到被 watchdog 杀掉 —— 症状就是"这首歌必定无限注销"。
+static const NSUInteger kLFMaxLines = 900;
+static const NSUInteger kLFMaxTextLength = 160;
+
++ (LFLyricTrack *)sanitize:(LFLyricTrack *)track {
+    if (!track || !track.lines.count) return track;
+
+    NSMutableArray<LFLyricLine *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (LFLyricLine *ly in track.lines) {
+        if (ly.text.length > kLFMaxTextLength) {
+            ly.text = [ly.text substringToIndex:kLFMaxTextLength];
+        }
+        // 同一时间点 + 同一文本只保留一条
+        NSString *key = [NSString stringWithFormat:@"%ld|%@",
+                         (long)(ly.time * 100.0 + 0.5), ly.text ?: @""];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [out addObject:ly];
+        if (out.count >= kLFMaxLines) break;
+    }
+    if (out.count != track.lines.count) track.lines = out;
+    return track;
+}
+
 + (NSTimeInterval)timeFromTag:(NSString *)tag {
     // 支持 mm:ss.xx / mm:ss / hh:mm:ss.xx
     NSScanner *sc = [NSScanner scannerWithString:tag];
@@ -45,12 +73,16 @@
     NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!s.length) return nil;
 
-    if ([s hasPrefix:@"<?xml"] || [s containsString:@"<tt"]) return [self parseTTML:s];
-    if ([s hasPrefix:@"{"]) {
+    LFLyricTrack *track = nil;
+    if ([s hasPrefix:@"<?xml"] || [s containsString:@"<tt"]) {
+        track = [self parseTTML:s];
+    } else if ([s hasPrefix:@"{"]) {
         // JSON：可能是网易云 YRC / QQ音乐 QRC
-        return [self parseYRC:s];
+        track = [self parseYRC:s];
+    } else {
+        track = [self parseLRC:s];
     }
-    return [self parseLRC:s];
+    return [self sanitize:track];
 }
 
 #pragma mark - LRC
@@ -72,6 +104,10 @@
             [text deleteCharactersInRange:m.range];
         }
         NSString *plain = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        // 一行歌词不该有 300 字；出现了说明这坨根本不是歌词（常见于把整个 JSON 当成
+        // 一行 LRC 丢进来），铺进 UILabel 只会变成几百 KB 的排版垃圾。
+        if (plain.length > 300) continue;
+        if ([plain hasPrefix:@"{"] || [plain hasPrefix:@"<"]) continue;
         for (NSTextCheckingResult *m in matches) {
             NSString *tag = [line substringWithRange:[m rangeAtIndex:1]];
             NSTimeInterval t = [self timeFromTag:tag];
@@ -160,6 +196,9 @@
         [lines addObject:ly];
     }
     if (!lines.count) return nil;
+    [lines sortUsingComparator:^NSComparisonResult(LFLyricLine *a, LFLyricLine *b) {
+        return a.time < b.time ? NSOrderedAscending : a.time > b.time ? NSOrderedDescending : NSOrderedSame;
+    }];
     LFLyricTrack *track = [LFLyricTrack new];
     track.lines = lines;
     return track;

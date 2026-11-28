@@ -62,12 +62,16 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
 }
 
 // ---------- 启动看门狗 ----------
-// 原理：dylib 一加载就写一个「正在启动」标记；等 SpringBoard 真正活下来（锁屏出现 / 开机 35 秒后）
-// 再把它删掉。下次启动如果发现标记还在，说明上一轮没走完就崩了 —— 这时直接不加载任何东西，
-// 让 SpringBoard 干干净净地起来。连续两次都这样，就写一个 disabled 文件彻底停用。
-// 目的只有一个：无论代码写错什么，都不能让你的手机进不了桌面。
+// 原理：dylib 一加载就写一个「本次启动还没稳定」的标记，**45 秒**之后才删。
+// 只要在这 45 秒内 SpringBoard 崩了（渲染炸了、卡死被 watchdog 杀），标记就留在盘上；
+// 下次启动读到标记就 +1。连续两次都没活过 45 秒，说明这插件在这台机器上必然崩，
+// 直接写 disabled 文件彻底不加载 —— 让你至少能进桌面，再把日志发给开发者。
+// 这一步是为了兜住「某一首歌触发无限注销」这种运行期崩溃：
+// 旧版在锁屏一出现就撤防，所以运行中崩溃它完全看不见，会一直循环下去。
 static NSString * const kLFBootMark   = @"/var/mobile/Library/Preferences/.lfx_booting";
 static NSString * const kLFDisabled   = @"/var/mobile/Library/Preferences/.lfx_disabled";
+
+static const NSInteger kLFBootCrashLimit = 2;    // 连续两次短命启动 → 自我停用
 
 static BOOL LFWatchdogCheckAndArm(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -79,7 +83,7 @@ static BOOL LFWatchdogCheckAndArm(void) {
                                                error:NULL];
     if (s.length) fails = s.integerValue;
 
-    if (fails >= 1) {
+    if (fails >= kLFBootCrashLimit) {
         [@"1" writeToFile:kLFDisabled atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         [fm removeItemAtPath:kLFBootMark error:NULL];
         return YES;
@@ -314,6 +318,10 @@ static void LFWatchdogDisarm(void) {
         if (!s) return;
         if (![title isEqualToString:s.currentTitle]) return;   // 已经切歌
         if (t.lines.count) {
+            if (t.lines.count > 200) {
+                NSLog(@"[LyricFlowX] 超长歌词 %@ - %@：%lu 行（已按安全阀处理）",
+                      title, artist ?: @"", (unsigned long)t.lines.count);
+            }
             [s.overlay setLyricTrack:t];
             [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
         }
@@ -355,10 +363,14 @@ static void LFWatchdogDisarm(void) {
         self.lastReassert = nowR;
         UIView *host = self.hostView;
         if (host && host.window) {
-            if (!self.overlay || self.overlay.superview != host || self.overlay.window == nil) {
-                [self attachOverlayIfNeeded];
-            } else {
-                [self.overlay reassertVisibility];
+            @try {
+                if (!self.overlay || self.overlay.superview != host || self.overlay.window == nil) {
+                    [self attachOverlayIfNeeded];
+                } else {
+                    [self.overlay reassertVisibility];
+                }
+            } @catch (NSException *e) {
+                NSLog(@"[LyricFlowX] reassert 异常: %@", e);
             }
         }
     }
@@ -380,8 +392,13 @@ static void LFWatchdogDisarm(void) {
     }
 
     if (self.hasBase) {
-        [self.overlay setPlaying:self.playing];
-        [self.overlay updateAtTime:[self estimatedElapsed] + self.currentOffset];
+        @try {
+            [self.overlay setPlaying:self.playing];
+            [self.overlay updateAtTime:[self estimatedElapsed] + self.currentOffset];
+        } @catch (NSException *e) {
+            NSLog(@"[LyricFlowX] 更新歌词异常，已清空: %@", e);
+            [self.overlay clear];
+        }
     }
 
     NSTimeInterval now = CACurrentMediaTime();
@@ -490,8 +507,8 @@ static void LFWatchdogDisarm(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     @try {
-        // 能走到这里说明锁屏已经正常显示 —— 本次启动成功了，撤掉看门狗标记
-        LFWatchdogDisarm();
+        // 注意：这里不再撤看门狗。锁屏出现 ≠ 启动成功，真正渲染一首歌可能才崩，
+        // 撤防要等 %ctor 那个 45 秒计时器。
         [LFManager shared].hostView = self.view;
         [[LFManager shared] startIfNeeded];
         [[LFManager shared] attachOverlayIfNeeded];
@@ -515,7 +532,7 @@ static void LFWatchdogDisarm(void) {
 
     %init(LFMain);
 
-    // 兜底：开机后若一直没进锁屏，只要 SpringBoard 活过 20 秒也算启动成功
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
+    // 活过 45 秒才算这一轮启动成功（期间任何崩溃都会留在标记里）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ LFWatchdogDisarm(); });
 }
