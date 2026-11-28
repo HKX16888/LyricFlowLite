@@ -2,7 +2,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 偏好管理：读取 com.danny.lyricflowlite.plist
+/// 偏好管理。
+/// 注意：域必须是 com.danny.lyricflowx —— 设置面板（Root.plist 里的 defaults）写的就是这个，
+/// 早先代码读的是 com.danny.lyricflowlite，两边对不上，导致「改了设置完全没反应」。
 @interface LFPreferences : NSObject
 
 + (instancetype)shared;
@@ -10,16 +12,36 @@ NS_ASSUME_NONNULL_BEGIN
 /// 总开关（锁屏歌词是否显示）
 @property (nonatomic, readonly) BOOL enabled;
 
-/// 长按歌词偏移功能开关（用户要求的独立开关）
-@property (nonatomic, readonly) BOOL longPressOffsetEnabled;
+/// 排版模式：1 居中景深模糊 / 2 左对齐卡拉OK双语 / 3 ColorFlow 封面自适应
+@property (nonatomic, readonly) NSInteger displayMode;
+/// 单指左右滑切样式时写回（会持久化并广播刷新）
+- (void)setDisplayModeValue:(NSInteger)mode;
 
-/// 显示双语翻译
+/// 非当前行高斯景深模糊
+@property (nonatomic, readonly) BOOL depthBlurEnabled;
+
+/// 逐字卡拉OK扫光
+@property (nonatomic, readonly) BOOL karaokeWordSweep;
+
+/// 显示双语翻译 / 副歌词
 @property (nonatomic, readonly) BOOL showTranslation;
 
-/// 逐字卡拉OK扫光（有逐字时间轴时）
-@property (nonatomic, readonly) BOOL karaokeEnabled;
+/// 对唱副声部自动右对齐
+@property (nonatomic, readonly) BOOL duetRightAlign;
 
-/// 歌词主字号
+/// 点击任意歌词行跳转进度
+@property (nonatomic, readonly) BOOL tapLineToSeek;
+
+/// 长按上下拖动调歌词偏移
+@property (nonatomic, readonly) BOOL longPressOffsetEnabled;
+
+/// 歌词颜色跟随封面取色（关闭 = 一律纯白）
+@property (nonatomic, readonly) BOOL followArtworkColor;
+
+/// 字号倍数（0.8 ~ 1.4）
+@property (nonatomic, readonly) CGFloat lyricFontScale;
+
+/// 歌词主字号（基准 22pt × 倍数）
 @property (nonatomic, readonly) CGFloat fontSize;
 
 /// 当前播放行的偏移量（秒），按曲目 key 存储

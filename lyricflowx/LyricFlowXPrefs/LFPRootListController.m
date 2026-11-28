@@ -16,7 +16,7 @@
 // 设置变化后通过 Darwin 通知 SpringBoard 里的 tweak
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     [super setPreferenceValue:value specifier:specifier];
-    notify_post("com.danny.lyricflowlite/prefsDidChange");
+    notify_post("com.danny.lyricflowx/prefsDidChange");
 }
 
 /// 插件运行期连续崩溃两次会写 .lfx_disabled 把自己彻底停用。
