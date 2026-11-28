@@ -79,7 +79,7 @@ static BOOL LFWatchdogCheckAndArm(void) {
                                                error:NULL];
     if (s.length) fails = s.integerValue;
 
-    if (fails >= 2) {
+    if (fails >= 1) {
         [@"1" writeToFile:kLFDisabled atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         [fm removeItemAtPath:kLFBootMark error:NULL];
         return YES;
@@ -423,7 +423,7 @@ static void LFWatchdogDisarm(void) {
 
     %init(LFMain);
 
-    // 兜底：开机后若一直没进锁屏，只要 SpringBoard 活过 40 秒也算启动成功
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
+    // 兜底：开机后若一直没进锁屏，只要 SpringBoard 活过 20 秒也算启动成功
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ LFWatchdogDisarm(); });
 }
