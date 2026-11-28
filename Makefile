@@ -7,7 +7,8 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 ARCHS = arm64 arm64e
 
 # iOS 15+（iOS 17 锁屏结构）
-TARGET = iphone:clang:latest:15.0
+# 显式用 theos/sdks 的 16.5 SDK（含 Preferences 私有框架 tbd），避免 theos 选 Xcode 公开 SDK（缺私有框架）
+TARGET = iphone:clang:16.5:15.0
 
 # Dopamine Rootless 安装到 /var/jb
 THEOS_PACKAGE_SCHEME = rootless
