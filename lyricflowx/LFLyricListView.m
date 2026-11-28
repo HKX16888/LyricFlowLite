@@ -17,6 +17,7 @@ static NSString *LFStyleName(NSInteger mode) {
 @property (nonatomic, strong) NSMutableArray<LFLyricRow *> *rows;
 @property (nonatomic, strong) CAGradientLayer *fadeMask;
 @property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, strong) UIPanGestureRecognizer *hpan;
 
 @property (nonatomic, strong, nullable) LFLyricTrack *track;
 @property (nonatomic) NSInteger activeIndex;
@@ -38,7 +39,11 @@ static NSString *LFStyleName(NSInteger mode) {
 
 @end
 
-@implementation LFLyricListView
+@implementation LFLyricListView {
+    BOOL _hpanDecided;
+    BOOL _hpanHorizontal;
+    BOOL _hpanFired;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -78,18 +83,16 @@ static NSString *LFStyleName(NSInteger mode) {
         lp.delegate = self;
         [_scroll addGestureRecognizer:lp];
 
-        // 单指左右滑：切换排版。为了不和上下滚动抢，允许同时识别，
-        // 并在识别成功后把滚动状态复位。
-        for (NSNumber *dir in @[@(UISwipeGestureRecognizerDirectionLeft),
-                                @(UISwipeGestureRecognizerDirectionRight)]) {
-            UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc]
-                                             initWithTarget:self action:@selector(handleStyleSwipe:)];
-            sw.direction = (UISwipeGestureRecognizerDirection)dir.integerValue;
-            sw.numberOfTouchesRequired = 1;
-            sw.cancelsTouchesInView = NO;
-            sw.delegate = self;
-            [_scroll addGestureRecognizer:sw];
-        }
+        // 单指左右滑切排版。
+        // 注意：不能用 UISwipeGestureRecognizer —— 它是离散手势，
+        // 会被 UIScrollView 的 pan 先一步吃掉，永远不触发。
+        // 改成自己判方向的 pan，并允许和纵向滚动同时识别。
+        _hpan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                        action:@selector(handleHorizontalPan:)];
+        _hpan.maximumNumberOfTouches = 1;
+        _hpan.cancelsTouchesInView = NO;
+        _hpan.delegate = self;
+        [_scroll addGestureRecognizer:_hpan];
 
         // 滚动插值：60fps 把 contentOffset 平滑推向当前行，
         // 比 UIView 动画稳得多，也不会和手指拖动打架。
@@ -374,17 +377,52 @@ static NSString *LFStyleName(NSInteger mode) {
     }
 }
 
-- (void)handleStyleSwipe:(UISwipeGestureRecognizer *)gr {
+/// 单指水平拖动：位移超过 56pt 且明显是横向时，切换一次排版。
+/// 纵向为主的拖动完全不理会，交给 UIScrollView 正常滚歌词。
+- (void)handleHorizontalPan:(UIPanGestureRecognizer *)gr {
+    CGPoint t = [gr translationInView:self];
+
+    switch (gr.state) {
+        case UIGestureRecognizerStateBegan:
+            _hpanDecided = NO;
+            _hpanHorizontal = NO;
+            _hpanFired = NO;
+            break;
+
+        case UIGestureRecognizerStateChanged: {
+            if (_hpanFired) break;
+            if (!_hpanDecided) {
+                if (fabs(t.x) < 22) break;              // 还看不出方向
+                _hpanDecided = YES;
+                _hpanHorizontal = (fabs(t.x) > fabs(t.y) * 1.3);
+            }
+            if (_hpanHorizontal && fabs(t.x) > 56) {
+                _hpanFired = YES;
+                [self switchStyleForward:(t.x > 0)];
+            }
+            break;
+        }
+
+        default:
+            _hpanDecided = NO;
+            _hpanHorizontal = NO;
+            _hpanFired = NO;
+            break;
+    }
+}
+
+- (void)switchStyleForward:(BOOL)forward {
     NSInteger mode = [self mode];
-    if (gr.direction == UISwipeGestureRecognizerDirectionRight) {
+    if (forward) {
         mode = (mode >= 3) ? 1 : mode + 1;
     } else {
         mode = (mode <= 1) ? 3 : mode - 1;
     }
-    _userScrolling = NO;              // 切样式后恢复跟随
+    _userScrolling = NO;
     [self.delegate lyricListView:self didChangeStyleTo:mode];
-    [self showToast:[NSString stringWithFormat:@"%@", LFStyleName(mode)]];
+    [self showToast:LFStyleName(mode)];
     [self refreshStyle];
+
     UISelectionFeedbackGenerator *g = [UISelectionFeedbackGenerator new];
     [g selectionChanged];
 }
@@ -485,13 +523,8 @@ static NSString *LFStyleName(NSInteger mode) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    // 单指左右滑必须和纵向滚动共存，否则滑动会被 scrollview 吃掉
-    if ([gr isKindOfClass:[UISwipeGestureRecognizer class]]) {
-        return (((UISwipeGestureRecognizer *)gr).numberOfTouchesRequired == 1);
-    }
-    if ([other isKindOfClass:[UISwipeGestureRecognizer class]]) {
-        return (((UISwipeGestureRecognizer *)other).numberOfTouchesRequired == 1);
-    }
+    // 水平切样式的手势必须和纵向滚动共存，否则会被 scrollview 的 pan 吃掉
+    if (gr == _hpan || other == _hpan) return YES;
     return NO;
 }
 
