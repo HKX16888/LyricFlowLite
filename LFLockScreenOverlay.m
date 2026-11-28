@@ -140,7 +140,7 @@
 }
 
 - (void)refreshLabels {
-    NSArray *lines = self.track.lines;
+    NSArray<LFLyricLine *> *lines = self.track.lines;
     NSInteger i = _currentIndex;
     _prevLabel.text = i > 0 ? lines[i - 1].text : nil;
     _nextLabel.text = i + 1 < lines.count ? lines[i + 1].text : nil;
@@ -153,7 +153,7 @@
 }
 
 - (void)updateKaraokeAtTime:(NSTimeInterval)time {
-    NSArray *lines = self.track.lines;
+    NSArray<LFLyricLine *> *lines = self.track.lines;
     if (_currentIndex < 0 || _currentIndex >= lines.count) return;
     LFLyricLine *line = lines[_currentIndex];
     if (!line.words.count || ![LFPreferences shared].karaokeEnabled) {
