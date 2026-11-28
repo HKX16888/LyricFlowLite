@@ -89,7 +89,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>崩溃保护：启动后 45 秒内崩溃（包括渲染某首歌时被系统杀掉）会记一次，连续两次就自动停用自己，先保证你能进桌面。修好后点下面这个按钮解除。</string>
+			<key>label</key><string>崩溃保护：插件每隔 20 秒记录一次「我还活着」，所以哪怕播放到一半被系统杀掉也能被识别。连续两次异常就自动停用自己，先保证你能进桌面。修好后点下面这个按钮解除。</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSButtonCell</string>

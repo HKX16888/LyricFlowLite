@@ -13,28 +13,31 @@
     return _specifiers;
 }
 
+// 设置变化后通过 Darwin 通知 SpringBoard 里的 tweak
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     [super setPreferenceValue:value specifier:specifier];
-    notify_post("com.danny.lyricflowx/reload");
+    notify_post("com.danny.lyricflowlite/prefsDidChange");
 }
 
-/// 插件连续两次启动异常时会写 .lfx_disabled 把自己彻底停用。
-/// 这里提供一个按钮，把那两个标记文件删掉，插件下次 respring 就会重新加载。
+/// 插件运行期连续崩溃两次会写 .lfx_disabled 把自己彻底停用。
+/// 这里把心跳文件（崩溃计数）和停用标记一起删掉，插件下次 respring 就会重新加载。
 - (void)resetWatchdog {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *mark     = @"/var/mobile/Library/Preferences/.lfx_booting";
+    NSString *alive    = @"/var/mobile/Library/Preferences/.lfx_alive";
+    NSString *oldMark  = @"/var/mobile/Library/Preferences/.lfx_booting";
     NSString *disabled = @"/var/mobile/Library/Preferences/.lfx_disabled";
 
-    BOOL hadMark     = [fm fileExistsAtPath:mark];
+    BOOL hadAlive    = [fm fileExistsAtPath:alive];
     BOOL hadDisabled = [fm fileExistsAtPath:disabled];
-    [fm removeItemAtPath:mark error:NULL];
+    [fm removeItemAtPath:alive error:NULL];
+    [fm removeItemAtPath:oldMark error:NULL];
     [fm removeItemAtPath:disabled error:NULL];
 
     NSString *msg;
     if (hadDisabled) {
         msg = @"已解除。注销（respring）后插件会重新加载。";
-    } else if (hadMark) {
-        msg = @"已清除残留的启动标记。注销后插件会重新加载。";
+    } else if (hadAlive) {
+        msg = @"已清除崩溃计数。注销后插件会重新加载。";
     } else {
         msg = @"当前没有被停用，插件本来就是正常加载状态。";
     }
@@ -51,6 +54,7 @@
 - (void)resetBlacklist {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *path = @"/var/mobile/Library/Preferences/.lfx_blacklist.plist";
+    NSString *inflight = @"/var/mobile/Library/Preferences/.lfx_inflight";
     NSArray *list = [NSArray arrayWithContentsOfFile:path];
     NSString *msg;
 
@@ -70,6 +74,7 @@
         [a addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *act) {
             [fm removeItemAtPath:path error:NULL];
+            [fm removeItemAtPath:inflight error:NULL];
         }]];
     }
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];

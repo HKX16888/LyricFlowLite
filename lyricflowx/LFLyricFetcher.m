@@ -254,18 +254,38 @@
 #pragma mark - 网络工具
 
 - (void)GET:(NSString *)url headers:(NSDictionary *)headers handler:(void (^)(id json, NSError *err))handler {
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
-                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                    timeoutInterval:15.0];
-    [headers enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *s) { [req setValue:v forHTTPHeaderField:k]; }];
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (err || !data) { if (handler) handler(nil, err); return; }
-            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if (handler) handler(json, nil);
-        });
-    }];
-    [task resume];
+    @try {
+        // 关键防线：标题里混进控制字符 / U+FFFC 时，拼出来的 URL 是非法的，
+        // URLWithString: 返回 nil，接着 requestWithURL:nil 会抛 NSInvalidArgumentException。
+        // 这个异常如果冒到 NSTimer 回调就是 SpringBoard 崩溃 → 注销 → 重启后同一首歌再崩。
+        NSURL *u = [url isKindOfClass:[NSString class]] && url.length ? [NSURL URLWithString:url] : nil;
+        if (!u) {
+            NSLog(@"[LyricFlowX] 非法 URL，跳过：%@", url);
+            if (handler) handler(nil, [NSError errorWithDomain:@"LF" code:-2
+                                                       userInfo:@{NSLocalizedDescriptionKey: @"非法 URL"}]);
+            return;
+        }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u
+                                                            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                        timeoutInterval:15.0];
+        [headers enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *s) { [req setValue:v forHTTPHeaderField:k]; }];
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    if (err || !data) { if (handler) handler(nil, err); return; }
+                    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if (handler) handler(json, nil);
+                } @catch (NSException *e) {
+                    NSLog(@"[LyricFlowX] 解析响应异常: %@", e);
+                    if (handler) handler(nil, nil);
+                }
+            });
+        }];
+        [task resume];
+    } @catch (NSException *e) {
+        NSLog(@"[LyricFlowX] 请求异常: %@", e);
+        if (handler) handler(nil, nil);
+    }
 }
 
 - (NSString *)urlEncode:(NSString *)s {

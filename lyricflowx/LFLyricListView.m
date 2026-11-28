@@ -159,17 +159,25 @@ static const NSInteger kLFMaxRows = 500;
 
 - (void)layoutRows {
     CGFloat width = self.bounds.size.width;
-    if (width < 1) return;
+    // isfinite 而不是 <1：NaN 和任何数比较都是 false，会一路漏下去变成
+    // contentSize = NaN → UIScrollView 内部算出 NaN 的 offset → CALayerInvalidGeometry 崩溃
+    if (!isfinite(width) || width < 1) return;
     CGFloat y = 0;
     for (LFLyricRow *row in _rows) {
         CGFloat h = [row layoutForWidth:width mode:[self mode]
                                   prefs:[LFPreferences shared] palette:self.palette];
+        if (!isfinite(h) || h < 0) h = 0;
         row.frame = CGRectMake(0, y, width, h);
         y += h;
     }
+    if (!isfinite(y)) { y = 0; }
     _scroll.contentSize = CGSizeMake(width, y);
-    if (_scroll.contentOffset.x != 0) {
-        _scroll.contentOffset = CGPointMake(0, _scroll.contentOffset.y);
+
+    CGPoint o = _scroll.contentOffset;
+    if (!isfinite(o.x) || !isfinite(o.y)) {
+        _scroll.contentOffset = CGPointZero;
+    } else if (o.x != 0) {
+        _scroll.contentOffset = CGPointMake(0, o.y);
     }
 }
 
@@ -387,9 +395,16 @@ static const NSInteger kLFMaxRows = 500;
 
 /// 任何情况下都不许有横向偏移：contentOffset.x 一旦不为 0，整块歌词就整体左移，
 /// 居中会变成偏左、左对齐会直接把开头的字推出屏幕。
+/// 注意必须用 isfinite：NaN != 0 恒为 true，会变成「设 NaN → 又回调 → 又设」的死循环，
+/// 主线程 100% 卡住 → SpringBoard 被 watchdog 杀掉 → 注销。
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    if (scrollView.contentOffset.x != 0) {
-        scrollView.contentOffset = CGPointMake(0, scrollView.contentOffset.y);
+    CGPoint o = scrollView.contentOffset;
+    if (!isfinite(o.x) || !isfinite(o.y)) {
+        scrollView.contentOffset = CGPointZero;
+        return;
+    }
+    if (o.x != 0) {
+        scrollView.contentOffset = CGPointMake(0, o.y);
     }
 }
 

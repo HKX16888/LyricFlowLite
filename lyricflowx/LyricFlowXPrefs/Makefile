@@ -3,12 +3,12 @@ THEOS_PACKAGE_SCHEME = rootless
 
 include $(THEOS)/makefiles/common.mk
 
-BUNDLE_NAME = LyricFlowXPrefs
+BUNDLE_NAME = LyricFlowLitePrefs
 
-LyricFlowXPrefs_FILES = LFPRootListController.m
-LyricFlowXPrefs_INSTALL_PATH = /Library/PreferenceBundles
-LyricFlowXPrefs_FRAMEWORKS = UIKit
-LyricFlowXPrefs_PRIVATE_FRAMEWORKS = Preferences
-LyricFlowXPrefs_CFLAGS = -fobjc-arc
+LyricFlowLitePrefs_FILES = LFPRootListController.m
+LyricFlowLitePrefs_INSTALL_PATH = /Library/PreferenceBundles
+LyricFlowLitePrefs_FRAMEWORKS = UIKit
+LyricFlowLitePrefs_PRIVATE_FRAMEWORKS = Preferences
+LyricFlowLitePrefs_CFLAGS = -fobjc-arc
 
 include $(THEOS_MAKE_PATH)/bundle.mk
