@@ -119,9 +119,17 @@ static void LFWatchdogDisarm(void) {
 @property (nonatomic) BOOL hasBase;
 @property (nonatomic) NSTimeInterval lastCalib;
 
+// 关键：第三方 App 只在开始播放时上报一次 ElapsedTime，之后一直是同一个旧值。
+// 每次采样都拿它去"纠偏"，就会把本地推算的时间反复拉回旧值 —— 歌词看着看着就停住不动了。
+// 所以这里要记住上次拿到的值，值没变说明是过期数据，直接忽略。
+@property (nonatomic) NSTimeInterval lastMRElapsed;
+@property (nonatomic) BOOL hasLastMR;
+@property (nonatomic) NSTimeInterval lyricFetchedAt;
+
 + (instancetype)shared;
 - (void)startIfNeeded;
 - (void)attachOverlayIfNeeded;
+- (void)fetchLyricsForCurrent;
 
 @end
 
@@ -207,7 +215,15 @@ static void LFWatchdogDisarm(void) {
         typeof(self) s = weakSelf;
         if (!s) return;
         NSDictionary *d = (__bridge NSDictionary *)info;
-        NSString *title = info ? d[(__bridge id)gMRTitle] : nil;
+
+        NSString *title  = info ? d[(__bridge id)gMRTitle]  : nil;
+        NSString *artist = info ? d[(__bridge id)gMRArtist] : nil;
+        if ([title isKindOfClass:[NSString class]]) {
+            title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        } else { title = nil; }
+        if ([artist isKindOfClass:[NSString class]]) {
+            artist = [artist stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        } else { artist = nil; }
 
         if (!title.length) {
             [s scheduleGracefulClear];
@@ -215,18 +231,43 @@ static void LFWatchdogDisarm(void) {
         }
         [s cancelPendingClear];
 
-        NSString *artist = info ? d[(__bridge id)gMRArtist] : nil;
         NSNumber *durNum = info ? d[(__bridge id)gMRDuration] : nil;
+        NSNumber *elNum  = info ? d[(__bridge id)gMRElapsed]  : nil;
+        NSNumber *rtNum  = info ? d[(__bridge id)gMRPlaybackRate] : nil;
         NSTimeInterval duration = durNum ? durNum.doubleValue : 0;
 
         BOOL changed = ![title isEqualToString:s.currentTitle] ||
                        ![artist isEqualToString:s.currentArtist];
-        s.currentTitle = title;
-        s.currentArtist = artist;
+
+        s.currentTitle    = title;
+        s.currentArtist   = artist;
         s.currentDuration = duration;
         s.currentTrackKey = [NSString stringWithFormat:@"%@_%@", title, artist ?: @""];
-        s.currentOffset = [[LFPreferences shared] offsetForTrackKey:s.currentTrackKey];
-        s.overlay.currentOffset = s.currentOffset;
+
+        if (changed) {
+            s.currentOffset = [[LFPreferences shared] offsetForTrackKey:s.currentTrackKey];
+            s.overlay.currentOffset = s.currentOffset;
+
+            s.lastMRElapsed = 0;
+            s.hasLastMR = NO;
+            [s rebaseElapsed:(elNum ? elNum.doubleValue : 0)
+                        rate:(rtNum ? rtNum.doubleValue : 1.0)];
+            if (elNum) { s.lastMRElapsed = elNum.doubleValue; s.hasLastMR = YES; }
+
+            [s.overlay clear];          // 换歌：先把上一首撤掉
+            [s fetchLyricsForCurrent];
+        } else {
+            // 同一首歌：只有「进度被明显拖动」才重新对齐，否则完全交给本地时间轴
+            if (elNum && s.hasBase) {
+                NSTimeInterval e = elNum.doubleValue;
+                if (fabs(e - [s estimatedElapsed]) > 1.5) {
+                    [s rebaseElapsed:e rate:(rtNum ? rtNum.doubleValue : 1.0)];
+                    s.lastMRElapsed = e;
+                    s.hasLastMR = YES;
+                }
+            }
+            [s.overlay show];
+        }
 
         // 封面配色（ColorFlow）
         NSData *art = info ? d[(__bridge id)gMRArtwork] : nil;
@@ -237,34 +278,39 @@ static void LFWatchdogDisarm(void) {
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                     LFPalette *p = [LFPalette paletteFromArtworkData:art];
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        if (p && [artKey isEqualToString:s.currentArtworkKey]) {
-                            s.overlay.palette = p;
-                            [s.overlay refreshStyle];
+                        typeof(self) ss = weakSelf;
+                        if (!ss) return;
+                        if (p && [artKey isEqualToString:ss.currentArtworkKey]) {
+                            ss.overlay.palette = p;
+                            [ss.overlay refreshStyle];
                         }
                     });
                 });
             }
         }
-
-        if (changed) {
-            NSNumber *el = info ? d[(__bridge id)gMRElapsed] : nil;
-            NSNumber *rt = info ? d[(__bridge id)gMRPlaybackRate] : nil;
-            [s rebaseElapsed:(el ? el.doubleValue : 0) rate:(rt ? rt.doubleValue : 1.0)];
-            s.lastCalib = CACurrentMediaTime();
-
-            [[LFLyricFetcher shared] fetchLyricsForTitle:title artist:artist duration:duration
-                                               completion:^(LFLyricTrack *t, NSError *e) {
-                typeof(self) ss = weakSelf;
-                if (!ss) return;
-                if ([title isEqualToString:ss.currentTitle]) {
-                    [ss.overlay setLyricTrack:t];
-                    [ss.overlay updateAtTime:[ss estimatedElapsed] + ss.currentOffset];
-                }
-            }];
-        } else {
-            [s.overlay show];
-        }
     });
+}
+
+/// 取当前这首歌的歌词。拿不到就保持现状（绝不清空），由 timerTick 每 3 秒重试一次。
+- (void)fetchLyricsForCurrent {
+    NSString *title = self.currentTitle;
+    NSString *artist = self.currentArtist;
+    if (!title.length) return;
+
+    self.lyricFetchedAt = CACurrentMediaTime();
+    NSTimeInterval duration = self.currentDuration;
+
+    __weak typeof(self) weakSelf = self;
+    [[LFLyricFetcher shared] fetchLyricsForTitle:title artist:artist duration:duration
+                                       completion:^(LFLyricTrack *t, NSError *e) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        if (![title isEqualToString:s.currentTitle]) return;   // 已经切歌
+        if (t.lines.count) {
+            [s.overlay setLyricTrack:t];
+            [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
+        }
+    }];
 }
 
 - (void)scheduleGracefulClear {
@@ -302,10 +348,19 @@ static void LFWatchdogDisarm(void) {
         [self refreshNowPlaying];
         return;
     }
-    if (!self.hasBase) return;
 
-    [self.overlay setPlaying:self.playing];
-    [self.overlay updateAtTime:[self estimatedElapsed] + self.currentOffset];
+    // 歌词没拿到就重试（3 秒最多一次），修「开头有歌词、播一会儿就没了」
+    if (![self.overlay hasLyrics]) {
+        NSTimeInterval now1 = CACurrentMediaTime();
+        if (now1 - self.lyricFetchedAt > 3.0) {
+            [self fetchLyricsForCurrent];
+        }
+    }
+
+    if (self.hasBase) {
+        [self.overlay setPlaying:self.playing];
+        [self.overlay updateAtTime:[self estimatedElapsed] + self.currentOffset];
+    }
 
     NSTimeInterval now = CACurrentMediaTime();
     if (now - self.lastCalib < 2.0) return;
@@ -323,11 +378,26 @@ static void LFWatchdogDisarm(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) s = weakSelf;
             if (!s) return;
-            BOOL rateChanged = ((mrRate > 0.01) != s.playing);
-            NSTimeInterval drift = mrElapsed - [s estimatedElapsed];
-            if (rateChanged || fabs(drift) > 0.6) {
+
+            BOOL nowPlaying = (mrRate > 0.01);
+            if (nowPlaying != s.playing) {
                 [s rebaseElapsed:mrElapsed rate:mrRate];
+                s.lastMRElapsed = mrElapsed;
+                s.hasLastMR = YES;
                 [s.overlay setPlaying:s.playing];
+                [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
+                return;
+            }
+
+            // elapsed 和上次一模一样 → 这是缓存里的过期值。
+            // 拿它纠偏会把时间每秒往回拉一次，歌词就"走着走着停住"，所以直接忽略。
+            if (s.hasLastMR && fabs(mrElapsed - s.lastMRElapsed) < 0.25) return;
+
+            s.lastMRElapsed = mrElapsed;
+            s.hasLastMR = YES;
+
+            if (fabs(mrElapsed - [s estimatedElapsed]) > 0.8) {
+                [s rebaseElapsed:mrElapsed rate:mrRate];
                 [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
             }
         });
@@ -352,10 +422,10 @@ static void LFWatchdogDisarm(void) {
         [self.hostView addSubview:self.overlay];
     }
 
-    // 歌词区：屏幕 25.5% ~ 61.5%，把下面整块留给 iOS 原生播放器（约 63% 起）
+    // 歌词区：屏幕 13% ~ 67%，下面留给 iOS 原生播放器
     CGFloat W = self.hostView.bounds.size.width;
     CGFloat H = self.hostView.bounds.size.height;
-    self.overlay.frame = CGRectMake(0, H * 0.255, W, H * 0.36);
+    self.overlay.frame = CGRectMake(0, H * 0.13, W, H * 0.54);
     [self.hostView bringSubviewToFront:self.overlay];
 
     [self refreshNowPlaying];

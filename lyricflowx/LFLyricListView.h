@@ -25,6 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// time 为「已叠加偏移」的播放时间
 - (void)updateAtTime:(NSTimeInterval)time;
+
+/// 是否已经有解析好的歌词（用于失败重试判断）
+- (BOOL)hasLyrics;
 - (void)setPlaying:(BOOL)playing;
 
 /// 偏好改了（模式/字号/翻译/模糊）后调用，重排并回到当前行

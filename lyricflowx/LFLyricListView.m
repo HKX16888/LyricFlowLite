@@ -4,10 +4,10 @@
 
 static NSString *LFStyleName(NSInteger mode) {
     switch (mode) {
-        case 1:  return @"经典居中";
-        case 2:  return @"对唱左对齐";
-        case 3:  return @"紧凑居中";
-        default: return @"经典居中";
+        case 1:  return @"居中景深模糊";
+        case 2:  return @"左对齐卡拉OK + 双语";
+        case 3:  return @"ColorFlow 封面自适应";
+        default: return @"居中景深模糊";
     }
 }
 
@@ -16,9 +16,11 @@ static NSString *LFStyleName(NSInteger mode) {
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) NSMutableArray<LFLyricRow *> *rows;
 @property (nonatomic, strong) CAGradientLayer *fadeMask;
+@property (nonatomic, strong) CADisplayLink *link;
 
 @property (nonatomic, strong, nullable) LFLyricTrack *track;
 @property (nonatomic) NSInteger activeIndex;
+@property (nonatomic) NSInteger lastAppliedIndex;
 @property (nonatomic) BOOL userScrolling;
 @property (nonatomic) BOOL resumeScheduled;
 
@@ -53,6 +55,7 @@ static NSString *LFStyleName(NSInteger mode) {
         _scroll.alwaysBounceVertical = YES;
         _scroll.delegate = self;
         _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        [_scroll.panGestureRecognizer addTarget:self action:@selector(panHint:)];
         [self addSubview:_scroll];
 
         _fadeMask = [CAGradientLayer layer];
@@ -60,7 +63,7 @@ static NSString *LFStyleName(NSInteger mode) {
                              (id)[UIColor blackColor].CGColor,
                              (id)[UIColor blackColor].CGColor,
                              (id)[UIColor clearColor].CGColor];
-        _fadeMask.locations = @[@0.0, @0.12, @0.86, @1.0];
+        _fadeMask.locations = @[@0.0, @0.14, @0.84, @1.0];
         _scroll.layer.mask = _fadeMask;
 
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
@@ -75,17 +78,30 @@ static NSString *LFStyleName(NSInteger mode) {
         lp.delegate = self;
         [_scroll addGestureRecognizer:lp];
 
+        // 单指左右滑：切换排版。为了不和上下滚动抢，允许同时识别，
+        // 并在识别成功后把滚动状态复位。
         for (NSNumber *dir in @[@(UISwipeGestureRecognizerDirectionLeft),
                                 @(UISwipeGestureRecognizerDirectionRight)]) {
             UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc]
                                              initWithTarget:self action:@selector(handleStyleSwipe:)];
             sw.direction = (UISwipeGestureRecognizerDirection)dir.integerValue;
-            sw.numberOfTouchesRequired = 2;   // 双指，避免和上下滚动冲突
+            sw.numberOfTouchesRequired = 1;
+            sw.cancelsTouchesInView = NO;
             sw.delegate = self;
             [_scroll addGestureRecognizer:sw];
         }
+
+        // 滚动插值：60fps 把 contentOffset 平滑推向当前行，
+        // 比 UIView 动画稳得多，也不会和手指拖动打架。
+        _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
+        _link.paused = YES;
+        [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
     return self;
+}
+
+- (void)dealloc {
+    [_link invalidate];
 }
 
 #pragma mark - 布局
@@ -100,7 +116,7 @@ static NSString *LFStyleName(NSInteger mode) {
 
     if (_rows.count && fabs(_scroll.bounds.size.width - [self lastLayoutWidth]) > 0.5) {
         [self layoutRows];
-        [self scrollToActiveAnimated:NO force:YES];
+        [self snapToActive];
     }
     [self layoutHUD];
 }
@@ -158,10 +174,12 @@ static NSString *LFStyleName(NSInteger mode) {
     _activeIndex = NSNotFound;
     for (LFLyricRow *r in _rows) [r removeFromSuperview];
     [_rows removeAllObjects];
+    _link.paused = YES;
     [UIView animateWithDuration:0.2 animations:^{ self.alpha = 0; }];
 }
 
 - (void)hide {
+    _link.paused = YES;
     [UIView animateWithDuration:0.2 animations:^{ self.alpha = 0; }];
 }
 
@@ -170,42 +188,47 @@ static NSString *LFStyleName(NSInteger mode) {
     if (self.alpha < 0.98) {
         [UIView animateWithDuration:0.25 animations:^{ self.alpha = 1; }];
     }
+    _link.paused = NO;
 }
 
 - (void)setPlaying:(BOOL)playing {
-    // 暂停时保持当前帧，不做额外处理（1.4.1 也只有卡拉OK 停止推进）
+    // 暂停时歌词停在当前帧，不额外处理
+}
+
+- (BOOL)hasLyrics {
+    return _rows.count > 0;
 }
 
 - (void)refreshStyle {
     if (!_rows.count) return;
     [self layoutRows];
     [self applyActiveIndexAnimated:NO];
-    [self scrollToActiveAnimated:NO force:YES];
+    [self snapToActive];
 }
 
 #pragma mark - 播放进度
 
 - (void)updateAtTime:(NSTimeInterval)time {
-    if (!_track.lines.count) return;
+    if (!_track.lines.count || !_rows.count) return;
 
     NSInteger idx = [_track indexForTime:time];
-    if (idx == NSNotFound) idx = 0;
     if (idx < 0) idx = 0;
     if (idx >= (NSInteger)_rows.count) idx = (NSInteger)_rows.count - 1;
 
-    if (idx != _activeIndex) {
-        _activeIndex = idx;
-        [self applyActiveIndexAnimated:YES];
-        if (!_userScrolling) [self scrollToActiveAnimated:YES force:NO];
-    }
+    // 每帧都刷一次距离（行内部有 diff，值没变就不动），
+    // 这样即使播放器上报的时间跳变，也不会出现"一堆行都亮着"的错乱。
+    _activeIndex = idx;
+    [self applyActiveIndexAnimated:(idx != _lastAppliedIndex)];
+    _lastAppliedIndex = idx;
 
-    // 只驱动当前行的逐字扫光，其余行静止，省开销
     LFLyricLine *line = _track.lines[idx];
     LFLyricRow *row = _rows[idx];
     [row updateKaraokeAtTime:(time - line.time)
                       active:YES
                         mode:[self mode]
                        prefs:[LFPreferences shared]];
+
+    if (_link.paused && self.alpha > 0.05) _link.paused = NO;
 }
 
 - (void)applyActiveIndexAnimated:(BOOL)animated {
@@ -233,22 +256,32 @@ static NSString *LFStyleName(NSInteger mode) {
     return y;
 }
 
-- (void)scrollToActiveAnimated:(BOOL)animated force:(BOOL)force {
+/// 立即对齐（切换排版、首次加载、面板改设置时用）
+- (void)snapToActive {
     if (_activeIndex == NSNotFound || _activeIndex >= (NSInteger)_rows.count) return;
-    if (_userScrolling && !force) return;
-    CGPoint target = CGPointMake(0, [self offsetForRow:_activeIndex]);
-    if (animated) {
-        [UIView animateWithDuration:0.42 delay:0 options:UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-                             self->_scroll.contentOffset = target;
-                         } completion:nil];
-    } else {
-        _scroll.contentOffset = target;
+    _scroll.contentOffset = CGPointMake(0, [self offsetForRow:_activeIndex]);
+}
+
+- (void)onFrame {
+    if (self.alpha < 0.05) { _link.paused = YES; return; }
+    if (_activeIndex == NSNotFound || _activeIndex >= (NSInteger)_rows.count) return;
+    if (_userScrolling) return;
+
+    CGFloat target = [self offsetForRow:_activeIndex];
+    CGFloat cur = _scroll.contentOffset.y;
+    CGFloat delta = target - cur;
+    if (fabs(delta) < 0.5) {
+        if (cur != target) _scroll.contentOffset = CGPointMake(0, target);
+        return;
     }
+    // 临界阻尼感：0.16 的插值系数，60fps 下大约 0.35s 到位，不飘不跳
+    CGFloat next = cur + delta * 0.16;
+    _scroll.contentOffset = CGPointMake(0, next);   // x 恒为 0，杜绝水平偏移
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     _userScrolling = YES;
+    [self cancelResume];
 }
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
@@ -259,21 +292,34 @@ static NSString *LFStyleName(NSInteger mode) {
     [self scheduleResume];
 }
 
+- (void)cancelResume {
+    _resumeScheduled = NO;
+}
+
 - (void)scheduleResume {
     if (_resumeScheduled) return;
     _resumeScheduled = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         typeof(self) s = weakSelf;
         if (!s) return;
         s->_resumeScheduled = NO;
         s->_userScrolling = NO;
-        [s scrollToActiveAnimated:YES force:YES];
     });
 }
 
-#pragma mark - 触摸：点行跳转 / 长按偏移 / 双指切样式
+/// 用户拖动时若突然开始水平移动，把纵向拖动让给左右切样式
+- (void)panHint:(UIPanGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        _userScrolling = YES;
+    } else if (gr.state == UIGestureRecognizerStateEnded ||
+               gr.state == UIGestureRecognizerStateCancelled) {
+        [self scheduleResume];
+    }
+}
+
+#pragma mark - 触摸
 
 - (LFLyricRow *)rowAtPoint:(CGPoint)point {
     CGPoint p = [_scroll convertPoint:point fromView:self];
@@ -335,8 +381,9 @@ static NSString *LFStyleName(NSInteger mode) {
     } else {
         mode = (mode <= 1) ? 3 : mode - 1;
     }
+    _userScrolling = NO;              // 切样式后恢复跟随
     [self.delegate lyricListView:self didChangeStyleTo:mode];
-    [self showToast:[NSString stringWithFormat:@"样式 %ld · %@", (long)mode, LFStyleName(mode)]];
+    [self showToast:[NSString stringWithFormat:@"%@", LFStyleName(mode)]];
     [self refreshStyle];
     UISelectionFeedbackGenerator *g = [UISelectionFeedbackGenerator new];
     [g selectionChanged];
@@ -367,7 +414,7 @@ static NSString *LFStyleName(NSInteger mode) {
     CGFloat w = 168, h = 32;
     _hud.frame = CGRectMake((self.bounds.size.width - w) / 2, 0, w, h);
     _hudLabel.frame = _hud.contentView.bounds;
-    _toast.frame = CGRectMake((self.bounds.size.width - 190) / 2, 0, 190, 32);
+    _toast.frame = CGRectMake((self.bounds.size.width - 240) / 2, 0, 240, 32);
     _toastLabel.frame = _toast.contentView.bounds;
 }
 
@@ -390,8 +437,11 @@ static NSString *LFStyleName(NSInteger mode) {
 
 - (void)hideHUDAfterDelay {
     [_hudTimer invalidate];
+    __weak typeof(self) weakSelf = self;
     _hudTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 repeats:NO block:^(NSTimer *t) {
-        [UIView animateWithDuration:0.25 animations:^{ self->_hud.alpha = 0; }];
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        [UIView animateWithDuration:0.25 animations:^{ s->_hud.alpha = 0; }];
     }];
 }
 
@@ -406,9 +456,9 @@ static NSString *LFStyleName(NSInteger mode) {
     [_toastTimer invalidate];
     _toast.alpha = 0;
     [UIView animateWithDuration:0.18 animations:^{ self->_toast.alpha = 1; }];
-    typeof(self) strongSelf = self;
+    __weak typeof(self) weakSelf = self;
     _toastTimer = [NSTimer scheduledTimerWithTimeInterval:1.4 repeats:NO block:^(NSTimer *t) {
-        typeof(strongSelf) s = strongSelf;
+        typeof(self) s = weakSelf;
         if (!s) return;
         [UIView animateWithDuration:0.25 animations:^{ s->_toast.alpha = 0; }];
     }];
@@ -416,14 +466,14 @@ static NSString *LFStyleName(NSInteger mode) {
 
 #pragma mark - 触摸穿透
 
-/// 只有「当前行上下两行」的范围内接收触摸，其余位置全部穿透给锁屏。
-/// 这样上滑解锁、下拉通知中心、左右切页都不会被这一层挡住。
+/// 只在「当前行上下约 2.5 行」内接收触摸，其余穿透给锁屏。
+/// 这段区域足够滚歌词、点左右滑切样式，又不会挡住底部上滑解锁。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.05) return nil;
     if (_activeIndex != NSNotFound && _activeIndex < (NSInteger)_rows.count) {
         LFLyricRow *row = _rows[_activeIndex];
         CGFloat centerY = row.frame.origin.y + row.bounds.size.height / 2.0 - _scroll.contentOffset.y;
-        CGFloat band = MAX(64.0, row.bounds.size.height * 2.0);
+        CGFloat band = MAX(96.0, row.bounds.size.height * 2.5);
         if (fabs(point.y - centerY) <= band) {
             return [super hitTest:point withEvent:event];
         }
@@ -433,14 +483,16 @@ static NSString *LFStyleName(NSInteger mode) {
 
 #pragma mark - 手势代理
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    // 单指左右滑必须和纵向滚动共存，否则滑动会被 scrollview 吃掉
+    if ([gr isKindOfClass:[UISwipeGestureRecognizer class]]) {
+        return (((UISwipeGestureRecognizer *)gr).numberOfTouchesRequired == 1);
+    }
+    if ([other isKindOfClass:[UISwipeGestureRecognizer class]]) {
+        return (((UISwipeGestureRecognizer *)other).numberOfTouchesRequired == 1);
+    }
     return NO;
 }
-
-/// 注意：这里**不能**去改 _scroll.panGestureRecognizer.delegate。
-/// 那个 delegate 是 UIScrollView 内部自己持有的，换掉会破坏它的手势状态机，
-/// 轻则滚不动，重则整个 SpringBoard 崩掉。
-/// 防误触靠的是 overlay 本身只有屏幕中段 36% 高（见 attachOverlayIfNeeded），
-/// 根本碰不到底部上滑解锁区，所以不需要在这里拦任何手势。
 
 @end

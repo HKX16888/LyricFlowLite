@@ -2,6 +2,9 @@
 
 static inline CGFloat LFRound(CGFloat v) { return floor(v + 0.5); }
 
+// CAFilter 实例很贵。之前的写法是每个非当前行每帧新建一个，
+// 50 行 × 每秒 10 次 = 每秒 500 个，SpringBoard 直接被拖到掉帧、甚至被系统杀掉。
+// 现在每行自己缓存一个，半径变了才重建。
 static id LFMakeBlurFilter(CGFloat radius) {
     Class filterClass = NSClassFromString(@"CAFilter");
     if (!filterClass) return nil;
@@ -19,7 +22,6 @@ static id LFMakeBlurFilter(CGFloat radius) {
     return filter;
 }
 
-
 @implementation LFLyricRow {
     UIView *_scaleContainer;
     UILabel *_baseLabel;
@@ -35,13 +37,16 @@ static id LFMakeBlurFilter(CGFloat radius) {
     CGFloat _textWidth;
     CGFloat _mainHeight;
     CGFloat _transHeight;
-    CGFloat _spacing;
     CGFloat _inset;
+    CGFloat _vpad;
 
     NSInteger _appliedMode;
     LFPalette *_palette;
     NSInteger _lastDistance;
     BOOL _hasDistance;
+
+    id _blurFilter;
+    CGFloat _appliedRadius;
 
     BOOL _karaokeActive;
     CGFloat _karaokeProgress;
@@ -60,15 +65,21 @@ static id LFMakeBlurFilter(CGFloat radius) {
         _scaleContainer.layer.anchorPoint = CGPointMake(0.5, 0.5);
         [self addSubview:_scaleContainer];
 
+        // 单行 + 自动缩字号：这样每行高度恒等，滚动永远不会跳位，
+        // 长句会自动缩小而不是折行把排版撑乱。
         _baseLabel = [UILabel new];
-        _baseLabel.numberOfLines = 0;
-        _baseLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        _baseLabel.numberOfLines = 1;
+        _baseLabel.adjustsFontSizeToFitWidth = YES;
+        _baseLabel.minimumScaleFactor = 0.62;
+        _baseLabel.lineBreakMode = NSLineBreakByClipping;
         _baseLabel.backgroundColor = [UIColor clearColor];
         [_scaleContainer addSubview:_baseLabel];
 
         _sweepLabel = [UILabel new];
-        _sweepLabel.numberOfLines = 0;
-        _sweepLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        _sweepLabel.numberOfLines = 1;
+        _sweepLabel.adjustsFontSizeToFitWidth = YES;
+        _sweepLabel.minimumScaleFactor = 0.62;
+        _sweepLabel.lineBreakMode = NSLineBreakByClipping;
         _sweepLabel.backgroundColor = [UIColor clearColor];
         [_scaleContainer addSubview:_sweepLabel];
 
@@ -78,7 +89,9 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
         _translationLabel = [UILabel new];
         _translationLabel.numberOfLines = 1;
-        _translationLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _translationLabel.adjustsFontSizeToFitWidth = YES;
+        _translationLabel.minimumScaleFactor = 0.7;
+        _translationLabel.lineBreakMode = NSLineBreakByClipping;
         _translationLabel.backgroundColor = [UIColor clearColor];
         [_scaleContainer addSubview:_translationLabel];
 
@@ -90,18 +103,33 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
 #pragma mark - 字体
 
-- (CGFloat)mainFontSizeForMode:(NSInteger)mode prefs:(LFPreferences *)prefs {
-    CGFloat base;
+// 三种排版 = 三种不同的「气质」，字号刻意控制在让 13 个汉字能排成一行
+- (CGFloat)baseFontSizeForMode:(NSInteger)mode {
     switch (mode) {
-        case 2:  base = 24.0; break;
-        case 3:  base = 20.5; break;
-        default: base = 24.5; break;
+        case 2:  return 21.5;   // 左对齐卡拉OK + 双语：稍小一点，双语更协调
+        case 3:  return 22.5;   // ColorFlow
+        default: return 22.5;   // 居中景深
     }
+}
+
+- (CGFloat)translationFontSizeForMode:(NSInteger)mode prefs:(LFPreferences *)prefs {
+    CGFloat base = (mode == 2) ? 14.0 : 14.5;
     return LFRound(base * prefs.lyricFontScale);
 }
 
-- (CGFloat)translationFontSizeForPrefs:(LFPreferences *)prefs {
-    return LFRound(14.0 * prefs.lyricFontScale);
+- (CGFloat)verticalPaddingForMode:(NSInteger)mode {
+    switch (mode) {
+        case 2:  return 10.0;
+        case 3:  return 11.0;
+        default: return 12.0;
+    }
+}
+
+- (CGFloat)horizontalInsetForMode:(NSInteger)mode {
+    switch (mode) {
+        case 2:  return 34.0;   // 左对齐要留出呼吸感
+        default: return 30.0;
+    }
 }
 
 #pragma mark - 排版
@@ -111,55 +139,41 @@ static id LFMakeBlurFilter(CGFloat radius) {
                     prefs:(LFPreferences *)prefs
                   palette:(LFPalette *)palette {
     _appliedMode = mode;
-    _inset = (mode == 2) ? 24.0 : 26.0;
-    _spacing = (mode == 3) ? 7.0 : 10.0;
-    _textWidth = MAX(40.0, width - _inset * 2);
+    _inset = [self horizontalInsetForMode:mode];
+    _vpad  = [self verticalPaddingForMode:mode];
+    _textWidth = MAX(80.0, width - _inset * 2);
 
-    // 1.4.1 每行用同一套字体（靠缩放/透明度做层次），这样行高恒定，滚动不会跳
-    _mainFont = [UIFont systemFontOfSize:[self mainFontSizeForMode:mode prefs:prefs]
-                                  weight:UIFontWeightSemibold];
-    _transFont = [UIFont systemFontOfSize:[self translationFontSizeForPrefs:prefs]
+    CGFloat fs = LFRound([self baseFontSizeForMode:mode] * prefs.lyricFontScale);
+    _mainFont = [UIFont systemFontOfSize:fs weight:UIFontWeightSemibold];
+    _transFont = [UIFont systemFontOfSize:[self translationFontSizeForMode:mode prefs:prefs]
                                    weight:UIFontWeightRegular];
 
     NSTextAlignment align = [self alignmentForMode:mode];
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
     ps.alignment = align;
-    ps.lineBreakMode = NSLineBreakByWordWrapping;
-    ps.lineSpacing = 0;
+    ps.lineBreakMode = NSLineBreakByClipping;
 
     NSDictionary *mainAttrs = @{ NSFontAttributeName: _mainFont,
                                  NSParagraphStyleAttributeName: ps };
     _baseLabel.attributedText = [[NSAttributedString alloc] initWithString:_baseText attributes:mainAttrs];
     _sweepLabel.attributedText = [[NSAttributedString alloc] initWithString:_baseText attributes:mainAttrs];
 
-    CGRect mainRect = [_baseText boundingRectWithSize:CGSizeMake(_textWidth, CGFLOAT_MAX)
-                                              options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-                                           attributes:mainAttrs
-                                              context:nil];
-    _mainHeight = ceil(mainRect.size.height);
-    if (_mainHeight < 1) _mainHeight = ceil(_mainFont.lineHeight);
+    // 高度只取一行字高，不随文字长短变化
+    _mainHeight = ceil(_mainFont.lineHeight);
 
-    _transHeight = 0;
-    BOOL hasTrans = prefs.showTranslation && _transText.length > 0;
-    if (hasTrans) {
-        NSDictionary *tAttrs = @{ NSFontAttributeName: _transFont,
-                                  NSParagraphStyleAttributeName: ps };
-        CGRect tr = [_transText boundingRectWithSize:CGSizeMake(_textWidth, CGFLOAT_MAX)
-                                             options:NSStringDrawingUsesLineFragmentOrigin
-                                          attributes:tAttrs
-                                             context:nil];
-        _transHeight = ceil(tr.size.height);
-    }
+    BOOL showTrans = prefs.showTranslation;
+    _transHeight = showTrans ? ceil(_transFont.lineHeight) : 0;
 
-    CGFloat rowH = _spacing * 2 + _mainHeight + (hasTrans ? 4 + _transHeight : 0);
+    CGFloat rowH = _vpad * 2 + _mainHeight + (showTrans ? 4 + _transHeight : 0);
     _rowHeight = rowH;
     self.frame = CGRectMake(self.frame.origin.x, self.frame.origin.y, width, rowH);
     _scaleContainer.frame = CGRectMake(0, 0, width, rowH);
 
-    _baseLabel.frame = CGRectMake(_inset, _spacing, _textWidth, _mainHeight);
+    _baseLabel.frame = CGRectMake(_inset, _vpad, _textWidth, _mainHeight);
     _sweepLabel.frame = _baseLabel.frame;
-    _translationLabel.frame = CGRectMake(_inset, _spacing + _mainHeight + 4, _textWidth, _transHeight);
-    _translationLabel.hidden = !hasTrans;
+    _translationLabel.frame = CGRectMake(_inset, _vpad + _mainHeight + 4, _textWidth, _transHeight);
+    _translationLabel.font = _transFont;
+    _translationLabel.text = _transText;
 
     [self applyPalette:palette mode:mode prefs:prefs];
     [self updateSweepMaskFrame];
@@ -168,9 +182,6 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
 - (NSTextAlignment)alignmentForMode:(NSInteger)mode {
     if (mode == 2) {
-        if ([_line respondsToSelector:NSSelectorFromString(@"isDuetRight")]) {
-            // 1.4.1 的对唱模式：对唱歌词右对齐（以括号/角色前缀判断）
-        }
         BOOL duet = [self isDuetRightLine];
         if (duet && [LFPreferences shared].duetRightAlign) return NSTextAlignmentRight;
         return NSTextAlignmentLeft;
@@ -179,11 +190,12 @@ static id LFMakeBlurFilter(CGFloat radius) {
 }
 
 - (BOOL)isDuetRightLine {
-    // 简易对唱判定：行首带 "(" "（" 或含 "：" 的双人对唱写法
+    // 对唱行：行首是 "(" / "（" ，或含 "：" 的双人写法
     NSString *t = _baseText;
     if (!t.length) return NO;
     unichar c = [t characterAtIndex:0];
-    return (c == '(' || c == 0xFF08);
+    if (c == '(' || c == 0xFF08) return YES;
+    return [t containsString:@"："] || [t containsString:@":"];
 }
 
 #pragma mark - 配色
@@ -195,7 +207,6 @@ static id LFMakeBlurFilter(CGFloat radius) {
     BOOL active = (_lastDistance == 0);
     BOOL karaoke = active && prefs.karaokeWordSweep && _line.words.count > 1 && _baseText.length > 0;
 
-    // 当前行亮色；非当前行 dim
     if (active && !karaoke) {
         _baseLabel.textColor = palette.activeColor;
     } else {
@@ -203,23 +214,24 @@ static id LFMakeBlurFilter(CGFloat radius) {
     }
     _sweepLabel.textColor = palette.activeColor;
     _sweepLabel.hidden = !karaoke;
-    _translationLabel.textColor = palette.translationColor;
-    _translationLabel.font = _transFont;
-    _translationLabel.alpha = active ? 0.92 : 0.55;
 
-    // 文字描边阴影，保证浅色壁纸上也看得清
+    // 翻译只在当前行显示，其余行留空占位 —— 画面干净，行高还不变
+    _translationLabel.textColor = palette.translationColor;
+    _translationLabel.alpha = 0.82;
+    _translationLabel.hidden = !(active && prefs.showTranslation && _transText.length > 0);
+
     for (UILabel *l in @[_baseLabel, _sweepLabel, _translationLabel]) {
         l.layer.shadowColor = palette.glowColor.CGColor;
         l.layer.shadowOffset = CGSizeMake(0, 0.5);
-        l.layer.shadowRadius = 3.0;
-        l.layer.shadowOpacity = 0.85;
+        l.layer.shadowRadius = 3.5;
+        l.layer.shadowOpacity = 0.9;
         l.layer.masksToBounds = NO;
     }
 
     [self updateSweepMaskFrame];
 }
 
-#pragma mark - 距离衰减（1.4.1 原表）
+#pragma mark - 距离衰减
 
 - (void)distanceValues:(NSInteger)distance
                   mode:(NSInteger)mode
@@ -229,27 +241,32 @@ static id LFMakeBlurFilter(CGFloat radius) {
     NSInteger d = distance;
     if (d > 3) d = 3;
     CGFloat scale = 1.0, alpha = 1.0, blur = 0.0;
-    if (mode == 2) {
-        switch (d) {
-            case 0: scale = 1.02; alpha = 1.00; break;
-            case 1: scale = 0.96; alpha = 0.66; break;
-            case 2: scale = 0.94; alpha = 0.46; break;
-            default: scale = 0.92; alpha = 0.28; break;
-        }
-    } else if (mode == 3) {
-        switch (d) {
-            case 0: scale = 1.04; alpha = 1.00; blur = 0.0; break;
-            case 1: scale = 0.94; alpha = 0.66; blur = 1.6; break;
-            case 2: scale = 0.90; alpha = 0.44; blur = 2.8; break;
-            default: scale = 0.88; alpha = 0.24; blur = 2.8; break;
-        }
-    } else {
-        switch (d) {
-            case 0: scale = 1.00; alpha = 1.00; blur = 0.0; break;
-            case 1: scale = 0.90; alpha = 0.62; blur = 1.6; break;
-            case 2: scale = 0.85; alpha = 0.40; blur = 2.8; break;
-            default: scale = 0.82; alpha = 0.24; blur = 4.0; break;
-        }
+
+    switch (mode) {
+        case 2:   // 左对齐：靠透明度拉开层次，不做模糊
+            switch (d) {
+                case 0: scale = 1.00; alpha = 1.00; break;
+                case 1: scale = 0.95; alpha = 0.58; break;
+                case 2: scale = 0.91; alpha = 0.34; break;
+                default: scale = 0.88; alpha = 0.18; break;
+            }
+            break;
+        case 3:   // ColorFlow：当前行略放大，远处模糊
+            switch (d) {
+                case 0: scale = 1.02; alpha = 1.00; blur = 0.0; break;
+                case 1: scale = 0.93; alpha = 0.55; blur = 1.1; break;
+                case 2: scale = 0.87; alpha = 0.32; blur = 2.2; break;
+                default: scale = 0.83; alpha = 0.16; blur = 3.0; break;
+            }
+            break;
+        default:  // 居中景深：最经典的「一行清楚、上下化开」
+            switch (d) {
+                case 0: scale = 1.00; alpha = 1.00; blur = 0.0; break;
+                case 1: scale = 0.90; alpha = 0.52; blur = 1.2; break;
+                case 2: scale = 0.84; alpha = 0.30; blur = 2.4; break;
+                default: scale = 0.80; alpha = 0.15; blur = 3.4; break;
+            }
+            break;
     }
     if (outScale) *outScale = scale;
     if (outAlpha) *outAlpha = alpha;
@@ -261,6 +278,8 @@ static id LFMakeBlurFilter(CGFloat radius) {
                  prefs:(LFPreferences *)prefs
               animated:(BOOL)animated {
     NSInteger d = labs((long)distance);
+    if (_hasDistance && _lastDistance == d) return;   // 值没变就完全不动，避免每帧重设
+
     BOOL activeChanged = (_lastDistance != 0 && d == 0) || (_lastDistance == 0 && d != 0);
     _lastDistance = d;
     _hasDistance = YES;
@@ -269,7 +288,6 @@ static id LFMakeBlurFilter(CGFloat radius) {
     [self distanceValues:d mode:mode scale:&scale alpha:&alpha blur:&blur];
     if (!prefs.depthBlurEnabled) blur = 0;
 
-    // 激活行换了 → 只换配色（行高不变，避免滚动跳位）
     if (activeChanged) {
         [self applyPalette:_palette mode:mode prefs:prefs];
     }
@@ -280,7 +298,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
         self->_scaleContainer.alpha = alpha;
     };
     if (animated) {
-        [UIView animateWithDuration:0.32 delay:0 options:UIViewAnimationOptionCurveEaseOut
+        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseOut
                          animations:apply completion:nil];
     } else {
         apply();
@@ -290,25 +308,23 @@ static id LFMakeBlurFilter(CGFloat radius) {
 }
 
 - (void)applyBlurRadius:(CGFloat)radius {
-    static BOOL filtersUnavailable = NO;
-    if (filtersUnavailable) return;
-
     if (radius <= 0.05) {
-        @try {
-            _scaleContainer.layer.filters = nil;
-            _scaleContainer.layer.shouldRasterize = NO;
-        } @catch (__unused NSException *e) {}
+        if (_blurFilter) {
+            @try { _scaleContainer.layer.filters = nil; } @catch (__unused NSException *e) {}
+            _blurFilter = nil;
+            _appliedRadius = 0;
+        }
         return;
     }
+    if (_blurFilter && fabs(_appliedRadius - radius) < 0.05) return;
+
     id filter = LFMakeBlurFilter(radius);
-    if (!filter) { filtersUnavailable = YES; return; }
+    if (!filter) return;
     @try {
         _scaleContainer.layer.filters = @[filter];
-        _scaleContainer.layer.shouldRasterize = YES;
-        _scaleContainer.layer.rasterizationScale = [UIScreen mainScreen].scale;
-    } @catch (__unused NSException *e) {
-        filtersUnavailable = YES;
-    }
+        _blurFilter = filter;
+        _appliedRadius = radius;
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 卡拉OK
@@ -318,7 +334,6 @@ static id LFMakeBlurFilter(CGFloat radius) {
     NSUInteger total = _baseText.length;
     if (!words.count || total == 0) return 0;
 
-    // 用逐字时间把「字符数」映射成进度，字间用线性插值，视觉上是连续扫光
     NSUInteger cumulative = 0;
     CGFloat progress = 0;
     for (NSUInteger i = 0; i < words.count; i++) {
@@ -355,9 +370,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
     _karaokeProgress = progress;
 
     if (!karaoke) {
-        if (_sweepLabel.hidden == NO) {
-            _sweepLabel.hidden = YES;
-        }
+        if (_sweepLabel.hidden == NO) _sweepLabel.hidden = YES;
         if (active) _baseLabel.textColor = (_palette ?: [LFPalette defaultPalette]).activeColor;
         return;
     }

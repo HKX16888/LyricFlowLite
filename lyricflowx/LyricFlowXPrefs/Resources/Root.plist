@@ -22,39 +22,39 @@
 			<key>validValues</key>
 			<array><integer>1</integer><integer>2</integer><integer>3</integer></array>
 			<key>validTitles</key>
-			<array><string>经典居中</string><string>对唱左对齐</string><string>紧凑居中</string></array>
+			<array><string>居中景深模糊歌词</string><string>左对齐卡拉OK逐字+双语</string><string>ColorFlow 封面自适应</string></array>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
-			<key>label</key><string>景深模糊（远处歌词模糊）</string>
+			<key>label</key><string>非当前行高斯景深模糊</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>depthBlurEnabled</string>
 			<key>default</key><true/>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
-			<key>label</key><string>逐字卡拉OK扫光</string>
+			<key>label</key><string>卡拉 OK 逐字扫光效果</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>karaokeWordSweep</string>
 			<key>default</key><true/>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
-			<key>label</key><string>显示双语翻译</string>
+			<key>label</key><string>显示双语翻译 / 副歌词</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>showTranslation</string>
 			<key>default</key><true/>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
-			<key>label</key><string>对唱歌词右对齐</string>
+			<key>label</key><string>对唱副声部自动右对齐</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>duetRightAlign</string>
 			<key>default</key><true/>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSwitchCell</string>
-			<key>label</key><string>点歌词行跳转播放</string>
+			<key>label</key><string>点击任意歌词行跳转进度</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>tapLineToSeek</string>
 			<key>default</key><true/>
@@ -78,7 +78,7 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>操作：双指左右滑切换排版；长按上下拖动调偏移；点某一行跳到该处</string>
+			<key>label</key><string>操作：单指左右滑切换排版；上下拖动滚歌词；长按上下拖动调偏移；点某一行跳到该处</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
