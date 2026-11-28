@@ -1,13 +1,13 @@
 #import "LFLockScreenOverlay.h"
 #import "LFPreferences.h"
 
+static const NSInteger kRowCount = 5;   // 显示 5 行歌词（当前行居中）
+
 @interface LFLockScreenOverlay () <UIGestureRecognizerDelegate>
 
 @property (nonatomic, strong) LFLyricTrack *track;
-@property (nonatomic, strong) UILabel *prevLabel;
-@property (nonatomic, strong) UILabel *currentLabel;
-@property (nonatomic, strong) UILabel *nextLabel;
-@property (nonatomic, strong) UILabel *transLabel;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *rowLabels;  // 5 行歌词
+@property (nonatomic, strong) UILabel *transLabel;                   // 当前行翻译
 
 // 偏移 HUD
 @property (nonatomic, strong) UIVisualEffectView *hudCapsule;
@@ -33,7 +33,7 @@
         self.alpha = 0;
         self.currentIndex = NSNotFound;
 
-        [self buildLabels];
+        [self buildRows];
 
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
                                              initWithTarget:self action:@selector(handleLongPress:)];
@@ -46,19 +46,17 @@
 
 /// 触摸穿透：只有歌词文字区域响应（长按偏移），其余区域穿透给下层原生播放器
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (CGRectContainsPoint(self.currentLabel.frame, point) ||
-        CGRectContainsPoint(self.prevLabel.frame, point) ||
-        CGRectContainsPoint(self.nextLabel.frame, point) ||
-        CGRectContainsPoint(self.transLabel.frame, point)) {
-        return self;
+    for (UILabel *l in self.rowLabels) {
+        if (CGRectContainsPoint(l.frame, point)) return self;
     }
+    if (CGRectContainsPoint(self.transLabel.frame, point)) return self;
     return nil;
 }
 
-- (void)buildLabels {
-    // 歌词文字统一加一层细阴影，保证在锁屏壁纸上可读
-    void (^style)(UILabel *, CGFloat, UIFontWeight) = ^(UILabel *l, CGFloat size, UIFontWeight w) {
-        l.font = [UIFont systemFontOfSize:size weight:w];
+- (void)buildRows {
+    _rowLabels = [NSMutableArray arrayWithCapacity:kRowCount];
+    for (int i = 0; i < kRowCount; i++) {
+        UILabel *l = [UILabel new];
         l.textColor = [UIColor whiteColor];
         l.textAlignment = NSTextAlignmentCenter;
         l.numberOfLines = 0;
@@ -68,24 +66,40 @@
         l.layer.shadowRadius = 2;
         l.layer.shadowOpacity = 0.5;
         [self addSubview:l];
-    };
-
-    CGFloat base = [LFPreferences shared].fontSize;
-
-    _prevLabel = [UILabel new];
-    style(_prevLabel, base * 0.78, UIFontWeightRegular);
-    _prevLabel.alpha = 0.45;
-
-    _currentLabel = [UILabel new];
-    style(_currentLabel, base, UIFontWeightSemibold);
-
-    _nextLabel = [UILabel new];
-    style(_nextLabel, base * 0.78, UIFontWeightRegular);
-    _nextLabel.alpha = 0.45;
+        [_rowLabels addObject:l];
+    }
 
     _transLabel = [UILabel new];
-    style(_transLabel, base * 0.6, UIFontWeightRegular);
-    _transLabel.alpha = 0.7;
+    _transLabel.textColor = [UIColor whiteColor];
+    _transLabel.textAlignment = NSTextAlignmentCenter;
+    _transLabel.numberOfLines = 1;
+    _transLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _transLabel.layer.shadowColor = [UIColor blackColor].CGColor;
+    _transLabel.layer.shadowOffset = CGSizeMake(0, 0.5);
+    _transLabel.layer.shadowRadius = 2;
+    _transLabel.layer.shadowOpacity = 0.5;
+    [self addSubview:_transLabel];
+}
+
+#pragma mark - 景深参数
+
+- (CGFloat)fontSizeForDepth:(NSInteger)depth {
+    CGFloat base = [LFPreferences shared].fontSize;
+    switch (depth) {
+        case 0: return base;
+        case 1: return base * 0.72;
+        case 2: return base * 0.56;
+        default: return base * 0.5;
+    }
+}
+
+- (CGFloat)alphaForDepth:(NSInteger)depth {
+    switch (depth) {
+        case 0: return 1.0;
+        case 1: return 0.42;
+        case 2: return 0.18;
+        default: return 0.12;
+    }
 }
 
 #pragma mark - 数据
@@ -96,7 +110,7 @@
     _lastTime = 0;
     if (track && track.lines.count) {
         _currentIndex = 0;
-        [self refreshLabels];
+        [self refreshRowsAnimated:NO];
         [self fadeIn];
     } else {
         [self clear];
@@ -106,9 +120,7 @@
 - (void)clear {
     _track = nil;
     self.alpha = 0;
-    self.prevLabel.text = nil;
-    self.currentLabel.text = nil;
-    self.nextLabel.text = nil;
+    for (UILabel *l in self.rowLabels) l.text = nil;
     self.transLabel.text = nil;
 }
 
@@ -134,21 +146,40 @@
     NSInteger idx = [self.track indexForTime:time];
     if (idx != _currentIndex) {
         _currentIndex = idx;
-        [self refreshLabels];
+        [self refreshRowsAnimated:YES];
     }
     [self updateKaraokeAtTime:time];
 }
 
-- (void)refreshLabels {
+/// 填充 5 行文字 + 翻译，可选动画滚动
+- (void)refreshRowsAnimated:(BOOL)animated {
     NSArray<LFLyricLine *> *lines = self.track.lines;
+    if (!lines.count) return;
     NSInteger i = _currentIndex;
-    _prevLabel.text = i > 0 ? lines[i - 1].text : nil;
-    _nextLabel.text = i + 1 < lines.count ? lines[i + 1].text : nil;
-    _currentLabel.text = lines[i].text;
-    if ([LFPreferences shared].showTranslation) {
-        _transLabel.text = lines[i].translation;
+
+    void (^apply)(void) = ^{
+        for (int r = 0; r < kRowCount; r++) {
+            NSInteger lineIdx = i + (r - 2);   // 位置 r 对应歌词行：r=2 是当前行
+            UILabel *l = self.rowLabels[r];
+            if (lineIdx >= 0 && lineIdx < lines.count) {
+                l.text = lines[lineIdx].text;
+            } else {
+                l.text = nil;
+            }
+        }
+        if ([LFPreferences shared].showTranslation) {
+            self.transLabel.text = lines[i].translation;
+        } else {
+            self.transLabel.text = nil;
+        }
+        [self layoutRows];
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut
+                         animations:apply completion:nil];
     } else {
-        _transLabel.text = nil;
+        apply();
     }
 }
 
@@ -156,13 +187,13 @@
     NSArray<LFLyricLine *> *lines = self.track.lines;
     if (_currentIndex < 0 || _currentIndex >= lines.count) return;
     LFLyricLine *line = lines[_currentIndex];
+    UILabel *current = self.rowLabels[2];   // 当前行在中间
     if (!line.words.count || ![LFPreferences shared].karaokeEnabled) {
-        _currentLabel.attributedText = nil;
-        _currentLabel.text = line.text;
+        current.attributedText = nil;
+        current.text = line.text;
         return;
     }
     NSTimeInterval rowTime = time - line.time;
-    // 计算已唱到的字数
     NSInteger sungCount = 0;
     for (LFLyricWord *w in line.words) {
         if (w.time <= rowTime) sungCount++;
@@ -172,13 +203,12 @@
     UIColor *todo = [UIColor colorWithWhite:1.0 alpha:0.35];
     [as addAttribute:NSForegroundColorAttributeName value:done range:NSMakeRange(0, MIN(sungCount, line.text.length))];
     [as addAttribute:NSForegroundColorAttributeName value:todo range:NSMakeRange(MIN(sungCount, line.text.length), MAX(0, (NSInteger)line.text.length - sungCount))];
-    _currentLabel.attributedText = as;
+    current.attributedText = as;
 }
 
 #pragma mark - 长按偏移（带开关）
 
 - (void)handleLongPress:(UILongPressGestureRecognizer *)gr {
-    // 开关：关闭时完全不响应长按偏移
     if (![LFPreferences shared].longPressOffsetEnabled) return;
 
     switch (gr.state) {
@@ -194,7 +224,6 @@
         case UIGestureRecognizerStateChanged: {
             if (!_adjusting) break;
             CGFloat dy = [gr locationInView:self].y - _adjustStartY;
-            // 200pt 对应 1 秒偏移
             NSTimeInterval newOffset = _adjustStartOffset + dy / 200.0;
             _currentOffset = newOffset;
             [self updateHudText];
@@ -257,23 +286,32 @@
 
 #pragma mark - 布局
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
+- (void)layoutRows {
     CGFloat w = self.bounds.size.width;
     CGFloat base = [LFPreferences shared].fontSize;
-    // 三段歌词垂直分布
-    CGFloat y = 0;
-    _prevLabel.frame = CGRectMake(16, y, w - 32, base * 1.2);
-    y += base * 1.3;
-    _currentLabel.frame = CGRectMake(16, y, w - 32, base * 1.4);
-    y += base * 1.5;
-    if ([LFPreferences shared].showTranslation) {
-        _transLabel.frame = CGRectMake(16, y, w - 32, base * 0.9);
-        y += base * 1.0;
-    } else {
-        _transLabel.frame = CGRectZero;
+    CGFloat rowH = base * 1.45;
+    CGFloat centerY = self.bounds.size.height / 2;
+
+    for (int r = 0; r < kRowCount; r++) {
+        NSInteger depth = r > 2 ? (r - 2) : (2 - r);   // r=2 是当前行（深度 0）
+        UILabel *l = self.rowLabels[r];
+        l.font = [UIFont systemFontOfSize:[self fontSizeForDepth:depth]
+                                   weight:(depth == 0 ? UIFontWeightSemibold : UIFontWeightRegular)];
+        l.alpha = [self alphaForDepth:depth];
+        CGFloat y = centerY + (r - 2) * rowH - rowH / 2;
+        l.frame = CGRectMake(16, y, w - 32, rowH);
     }
-    _nextLabel.frame = CGRectMake(16, y, w - 32, base * 1.2);
+
+    // 翻译紧贴当前行下方
+    CGFloat transY = centerY + rowH * 0.5;
+    self.transLabel.frame = CGRectMake(16, transY, w - 32, base * 0.7);
+    self.transLabel.font = [UIFont systemFontOfSize:base * 0.56 weight:UIFontWeightRegular];
+    self.transLabel.alpha = 0.65;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self layoutRows];
 }
 
 @end
