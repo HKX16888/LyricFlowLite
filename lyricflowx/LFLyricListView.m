@@ -31,6 +31,10 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic, strong) UIPanGestureRecognizer *hpan;
 
 @property (nonatomic, strong, nullable) LFLyricTrack *track;
+/// 当前已铺好的歌词指纹（行数 + 首末行时间）。
+/// 锁屏这一圈里 MediaRemote 会反复推同一首歌的信息，每次回调都可能重新取一次词；
+/// 如果每来一次就拆掉几百个 view 重铺一遍，主线程会被无限重建拖死 —— 那正是「注销」的典型成因。
+@property (nonatomic, copy) NSString *trackSignature;
 @property (nonatomic) NSInteger activeIndex;
 @property (nonatomic) NSInteger lastAppliedIndex;
 @property (nonatomic) BOOL userScrolling;
@@ -186,9 +190,25 @@ static const NSInteger kLFMaxRows = 500;
 
 #pragma mark - 数据
 
+- (NSString *)signatureForTrack:(LFLyricTrack *)t {
+    if (!t.lines.count) return @"";
+    LFLyricLine *f = t.lines.firstObject;
+    LFLyricLine *l = t.lines.lastObject;
+    return [NSString stringWithFormat:@"%lu|%.2f|%.2f|%lu",
+            (unsigned long)t.lines.count, f.time, l.time, (unsigned long)l.text.length];
+}
+
 - (void)setLyricTrack:(LFLyricTrack *)track {
     @try {
+        NSString *sig = [self signatureForTrack:track];
+        // 同一份歌词重复送进来：只把可见性推回去，绝不动已经铺好的行
+        if (sig.length && _rows.count && [sig isEqualToString:_trackSignature]) {
+            _track = track;
+            if (!_wantVisible) [self show];
+            return;
+        }
         _track = track;
+        _trackSignature = sig;
         _activeIndex = NSNotFound;
         _userScrolling = NO;
         if (!track.lines.count) {
@@ -206,6 +226,7 @@ static const NSInteger kLFMaxRows = 500;
 
 - (void)clear {
     _track = nil;
+    _trackSignature = nil;
     _activeIndex = NSNotFound;
     _lastAppliedIndex = NSNotFound;
     _wantVisible = NO;

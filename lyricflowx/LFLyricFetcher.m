@@ -2,6 +2,13 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 
+@interface LFLyricFetcher ()
+- (void)rawSearchWithTitle:(NSString *)title artist:(NSString *)artist
+                completion:(LFLyricFetchCompletion)completion;
++ (NSString *)cleanedTitle:(NSString *)title;
++ (NSString *)cleanedArtist:(NSString *)artist;
+@end
+
 @implementation LFLyricFetcher {
     NSCache *_memoryCache;
 }
@@ -92,6 +99,27 @@
 
 - (void)searchWithTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration
              completion:(LFLyricFetchCompletion)completion {
+    [self rawSearchWithTitle:title artist:artist completion:^(LFLyricTrack *t, NSError *e) {
+        if (t) { if (completion) completion(t, nil); return; }
+
+        // 三个源都没结果 → 把歌名洗一遍再试一次。
+        // 各家曲库里同一首歌常见的写法是「歌名 (Live)」「歌名【某某版】」「歌名 feat. XXX」，
+        // 而流媒体报上来的标题、曲库里的标题往往不一致，直搜必然落空。
+        NSString *cleanTitle  = [LFLyricFetcher cleanedTitle:title];
+        NSString *cleanArtist = [LFLyricFetcher cleanedArtist:artist];
+        BOOL changed = ![cleanTitle isEqualToString:title] || ![cleanArtist isEqualToString:artist];
+        if (!changed || !cleanTitle.length) {
+            if (completion) completion(nil, e);
+            return;
+        }
+        NSLog(@"[LyricFlowX] 换关键词重搜：%@ → %@", title, cleanTitle);
+        [self rawSearchWithTitle:cleanTitle artist:cleanArtist completion:completion];
+    }];
+}
+
+/// 三级回退，不再做二次清洗（由 searchWithTitle 负责，避免无限递归）
+- (void)rawSearchWithTitle:(NSString *)title artist:(NSString *)artist
+                completion:(LFLyricFetchCompletion)completion {
     [self fetchLRCLIB:title artist:artist completion:^(LFLyricTrack *t, NSError *e) {
         if (t) { if (completion) completion(t, nil); return; }
         [self fetchNetEase:title artist:artist completion:^(LFLyricTrack *t2, NSError *e2) {
@@ -99,6 +127,41 @@
             [self fetchQQMusic:title artist:artist completion:completion];
         }];
     }];
+}
+
+#pragma mark - 歌名清洗（只用于降级搜索）
+
++ (NSString *)cleanedTitle:(NSString *)title {
+    if (![title isKindOfClass:[NSString class]] || !title.length) return @"";
+    NSString *t = title;
+    // 去掉各种括号补充说明：(Live) （伴奏） [Remix] 【某某版】
+    t = [t stringByReplacingOccurrencesOfString:@"[（(\\[【][^）)\\]】]{0,30}[）)\\]】]"
+                                     withString:@""
+                                        options:NSRegularExpressionSearch
+                                          range:NSMakeRange(0, t.length)];
+    // 去掉 feat. / ft. 之后的所有内容
+    t = [t stringByReplacingOccurrencesOfString:@"\\s*[-–—]?\\s*(?:feat|ft|Feat|FT)\\.?\\s+.*$"
+                                     withString:@""
+                                        options:NSRegularExpressionSearch
+                                          range:NSMakeRange(0, t.length)];
+    t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return t.length ? t : title;
+}
+
++ (NSString *)cleanedArtist:(NSString *)artist {
+    if (![artist isKindOfClass:[NSString class]] || !artist.length) return @"";
+    // 「周杰伦/费玉清」这种合唱写法，曲库里通常只登记第一个
+    NSString *a = artist;
+    NSArray *seps = @[@"/", @"、", @"&", @",", @"，", @" x ", @" X ", @" vs. ", @" vs "];
+    for (NSString *sep in seps) {
+        NSRange r = [a rangeOfString:sep];
+        if (r.location != NSNotFound && r.location > 0) {
+            a = [a substringToIndex:r.location];
+            break;
+        }
+    }
+    a = [a stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return a.length ? a : artist;
 }
 
 #pragma mark - LRCLIB
@@ -206,7 +269,18 @@
 }
 
 - (NSString *)urlEncode:(NSString *)s {
-    return [s stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    if (![s isKindOfClass:[NSString class]] || !s.length) return @"";
+    // 只保留 RFC 3986 的 unreserved 字符。
+    // 之前用 URLQueryAllowedCharacterSet，它把 & = + ? / # 都当合法字符放过，
+    // 于是《AC/DC》《A&B》《1+1》这类歌名会把 query 截断或改写，三个歌词源全部搜不到 —— 
+    // 表现就是「这首歌永远没歌词」，然后每 3 秒重试一次，白烧 CPU 和电。
+    static NSCharacterSet *keep = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keep = [NSCharacterSet characterSetWithCharactersInString:
+                @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    });
+    return [s stringByAddingPercentEncodingWithAllowedCharacters:keep] ?: @"";
 }
 
 #pragma mark - 缓存

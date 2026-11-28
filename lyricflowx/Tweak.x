@@ -100,6 +100,99 @@ static void LFWatchdogDisarm(void) {
     });
 }
 
+// ---------- 单曲隔离 ----------
+// 「某一首歌固定触发无限注销」的机制是这样的：切歌 → 取歌词 → 铺几百行 → 那一份数据把
+// SpringBoard 拖死 → 注销 → 重启后音乐还在放同一首歌 → 又走一遍 → 再死。看门狗只能在整个
+// 插件崩两次之后把它全关掉，等于为了这一首歌牺牲所有歌。
+//
+// 这里改成按曲目隔离：开始为某首歌取歌词时，先落一个「正在处理这首歌」的标记；
+// 这首歌安稳活过 60 秒才把标记删掉。启动时若标记还在，说明上次就是被它带崩的 → 拉黑，
+// 以后遇到这首歌直接跳过歌词，其余歌曲完全不受影响。用户不必知道是哪一首歌。
+static NSString * const kLFInflight  = @"/var/mobile/Library/Preferences/.lfx_inflight";
+static NSString * const kLFBlacklist = @"/var/mobile/Library/Preferences/.lfx_blacklist.plist";
+
+/// 曲名归一化：去掉零宽字符、全角空格、换行，压掉连续空格，限长。
+/// 目的不只是「好看」—— MediaRemote 有时候报上来的标题带不可见字符，
+/// 用它做 equal 比较会反复判定成「切歌了」，于是反复 clear + 重新取词 + 重建几百行，
+/// 这本身就是一条能把 SpringBoard 拖死的路径。
+static NSString *LFNormalizeTrackName(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || !s.length) return @"";
+    NSMutableString *m = [NSMutableString stringWithCapacity:s.length];
+    NSUInteger n = MIN(s.length, (NSUInteger)200);
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = [s characterAtIndex:i];
+        // 零宽空格/连接符、BOM、不换行空格：全部丢掉
+        if (c == 0x200B || c == 0x200C || c == 0x200D || c == 0xFEFF ||
+            c == 0x00A0 || c == 0x2007 || c == 0x202F || c == 0x2060) continue;
+        if (c == 0x3000 || c == '\n' || c == '\r' || c == '\t') c = ' ';
+        [m appendFormat:@"%C", c];
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *p in [m componentsSeparatedByString:@" "]) {
+        if (p.length) [parts addObject:p];
+    }
+    NSString *t = [parts componentsJoinedByString:@" "];
+    if (t.length > 120) {
+        NSUInteger cut = 120;
+        unichar last = [t characterAtIndex:cut - 1];
+        if (last >= 0xD800 && last <= 0xDBFF) cut -= 1;   // 别把 emoji 切成半个
+        t = [t substringToIndex:cut];
+    }
+    return t;
+}
+
+/// 黑名单键：歌手 + 曲名（都归一化过）。繁体原样保留 —— 繁简转换只用在搜索上。
+static NSString *LFInflightKey(NSString *title, NSString *artist) {
+    NSString *t = LFNormalizeTrackName(title);
+    if (!t.length) return @"";
+    NSString *a = LFNormalizeTrackName(artist);
+    return [NSString stringWithFormat:@"%@ - %@", a.length ? a : @"未知歌手", t];
+}
+
+static NSMutableArray<NSString *> *LFLoadBlacklist(void) {
+    NSArray *a = [NSArray arrayWithContentsOfFile:kLFBlacklist];
+    return [a isKindOfClass:[NSArray class]] ? [a mutableCopy] : [NSMutableArray array];
+}
+
+static BOOL LFIsBlacklisted(NSString *key) {
+    if (!key.length) return NO;
+    return [LFLoadBlacklist() containsObject:key];
+}
+
+static void LFAddBlacklist(NSString *key) {
+    if (!key.length) return;
+    NSMutableArray *bl = LFLoadBlacklist();
+    if ([bl containsObject:key]) return;
+    [bl addObject:key];
+    while (bl.count > 40) [bl removeObjectAtIndex:0];   // 只留最近 40 条
+    [bl writeToFile:kLFBlacklist atomically:YES];
+    NSLog(@"[LyricFlowX] 已隔离曲目：%@", key);
+}
+
+/// 启动时调用：上一轮遗留下来的 inflight 标记 = 上次崩在这首歌上。
+/// 用文件修改时间做窗口（15 分钟），避免正常关机/隔夜重启被误判成「刚崩过」。
+static void LFCheckInflight(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = kLFInflight;
+    if (![fm fileExistsAtPath:path]) return;
+
+    NSString *s = [NSString stringWithContentsOfFile:path
+                                            encoding:NSUTF8StringEncoding
+                                               error:NULL];
+    NSString *key = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+    NSDate *mtime = attrs[NSFileModificationDate];
+    NSTimeInterval age = mtime ? -[mtime timeIntervalSinceNow] : 1e9;
+
+    if (key.length && age >= 0 && age < 900) {
+        LFAddBlacklist(key);
+    } else if (key.length) {
+        NSLog(@"[LyricFlowX] inflight 标记过期（%.0fs），不隔离：%@", age, key);
+    }
+    [fm removeItemAtPath:path error:NULL];
+}
+
 // ---------- 管理器 ----------
 @interface LFManager : NSObject <LFLyricListViewDelegate>
 
@@ -131,10 +224,17 @@ static void LFWatchdogDisarm(void) {
 @property (nonatomic) NSTimeInterval lyricFetchedAt;
 @property (nonatomic) NSTimeInterval lastReassert;
 
+/// 当前正在「观察」的曲目（已经铺了歌词、还没确认安全）
+@property (nonatomic, copy) NSString *inflightKey;
+@property (nonatomic) NSTimeInterval inflightAt;
+/// 已经提示过「这首歌被跳过」的曲目，避免每 3 秒弹一次
+@property (nonatomic, copy) NSString *blacklistNotifiedKey;
+
 + (instancetype)shared;
 - (void)startIfNeeded;
 - (void)attachOverlayIfNeeded;
 - (void)fetchLyricsForCurrent;
+- (void)markInflight:(NSString *)key;
 
 @end
 
@@ -161,6 +261,11 @@ static void LFWatchdogDisarm(void) {
 }
 
 - (void)start {
+    // 先处理上一轮遗留的「崩在哪首歌」标记，再开始干活
+    @try {
+        LFCheckInflight();
+    } @catch (__unused NSException *e) {}
+
     LFLoadMediaRemote();
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -228,12 +333,11 @@ static void LFWatchdogDisarm(void) {
 
         NSString *title  = info ? d[(__bridge id)gMRTitle]  : nil;
         NSString *artist = info ? d[(__bridge id)gMRArtist] : nil;
-        if ([title isKindOfClass:[NSString class]]) {
-            title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        } else { title = nil; }
-        if ([artist isKindOfClass:[NSString class]]) {
-            artist = [artist stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        } else { artist = nil; }
+        // 归一化：去零宽字符/全角空格/换行，压掉多余空格。
+        // 不这么做的话，标题里夹一个不可见字符就会让下面的 equal 判断反复失效，
+        // 表现成「一直以为切歌了」→ 反复重建歌词层，是最容易把 SpringBoard 拖死的一条路径。
+        title  = [title isKindOfClass:[NSString class]]  ? LFNormalizeTrackName(title)  : @"";
+        artist = [artist isKindOfClass:[NSString class]] ? LFNormalizeTrackName(artist) : @"";
 
         if (!title.length) {
             [s scheduleGracefulClear];
@@ -308,6 +412,19 @@ static void LFWatchdogDisarm(void) {
     NSString *artist = self.currentArtist;
     if (!title.length) return;
 
+    // 这首歌以前把 SpringBoard 带崩过 → 直接跳过，只给一句提示，绝不再碰它的歌词数据
+    NSString *key = LFInflightKey(title, artist);
+    if (LFIsBlacklisted(key)) {
+        // 把重试计时推到 10 分钟后：这首歌不再重试，也不会每 3 秒弹一次提示
+        self.lyricFetchedAt = CACurrentMediaTime() + 600;
+        if (![key isEqualToString:self.blacklistNotifiedKey]) {
+            self.blacklistNotifiedKey = key;
+            [self.overlay clear];
+            [self.overlay showToast:@"该曲目曾导致系统不稳定，已跳过歌词"];
+        }
+        return;
+    }
+
     self.lyricFetchedAt = CACurrentMediaTime();
     NSTimeInterval duration = self.currentDuration;
 
@@ -322,10 +439,22 @@ static void LFWatchdogDisarm(void) {
                 NSLog(@"[LyricFlowX] 超长歌词 %@ - %@：%lu 行（已按安全阀处理）",
                       title, artist ?: @"", (unsigned long)t.lines.count);
             }
+            // 马上要铺行了 —— 先落「正在处理这首歌」的标记。
+            // 如果这一份数据真会把 SpringBoard 拖死，下次启动就读得到是哪首歌。
+            [s markInflight:key];
             [s.overlay setLyricTrack:t];
             [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
         }
     }];
+}
+
+/// 记下「当前这首歌已经铺了歌词」。60 秒内没出事就由 timerTick 撤掉；
+/// 如果这段时间 SpringBoard 崩了，标记会留在盘上，下次启动把这首歌拉黑。
+- (void)markInflight:(NSString *)key {
+    if (!key.length) return;
+    self.inflightKey = key;
+    self.inflightAt = CACurrentMediaTime();
+    [key writeToFile:kLFInflight atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
 - (void)scheduleGracefulClear {
@@ -388,6 +517,15 @@ static void LFWatchdogDisarm(void) {
         NSTimeInterval now1 = CACurrentMediaTime();
         if (now1 - self.lyricFetchedAt > 3.0) {
             [self fetchLyricsForCurrent];
+        }
+    }
+
+    // 这首歌已经铺了歌词并安稳活了 60 秒 → 它不是「毒曲」，撤掉隔离标记
+    if (self.inflightKey.length && self.inflightAt > 0) {
+        if (CACurrentMediaTime() - self.inflightAt > 60.0) {
+            [[NSFileManager defaultManager] removeItemAtPath:kLFInflight error:NULL];
+            self.inflightKey = nil;
+            self.inflightAt = 0;
         }
     }
 

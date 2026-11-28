@@ -46,4 +46,34 @@
     [self presentViewController:a animated:YES completion:nil];
 }
 
+/// 插件会把「把系统带崩过」的单曲拉黑（只跳过那首歌的歌词，不影响其他歌）。
+/// 万一误判（比如那次其实是别的原因崩的），点这里一次性清空，让它们重新走正常流程。
+- (void)resetBlacklist {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = @"/var/mobile/Library/Preferences/.lfx_blacklist.plist";
+    NSArray *list = [NSArray arrayWithContentsOfFile:path];
+    NSString *msg;
+
+    if (!list.count) {
+        msg = @"当前没有被隔离的曲目。";
+    } else {
+        NSMutableString *m = [NSMutableString stringWithFormat:@"共 %lu 首：\n\n", (unsigned long)list.count];
+        for (NSString *s in list) [m appendFormat:@"· %@\n", s];
+        [m appendString:@"\n清空后这些歌会重新尝试加载歌词。"];
+        msg = m;
+    }
+
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"已隔离的曲目"
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    if (list.count) {
+        [a addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *act) {
+            [fm removeItemAtPath:path error:NULL];
+        }]];
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
 @end

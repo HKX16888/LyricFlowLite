@@ -96,6 +96,15 @@
 			<key>label</key><string>解除崩溃保护（重新加载插件）</string>
 			<key>action</key><string>resetWatchdog</string>
 		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>单曲隔离：某首歌一旦把系统带崩，下次启动会自动把「这一首」拉黑（只跳过它的歌词，其他歌照常）。这里可以查看并清空。</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSButtonCell</string>
+			<key>label</key><string>查看 / 清空已隔离的曲目</string>
+			<key>action</key><string>resetBlacklist</string>
+		</dict>
 	</array>
 </dict>
 </plist>
