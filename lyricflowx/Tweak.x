@@ -316,21 +316,6 @@ static void LFCheckInflight(void) {
 @property (nonatomic, copy) NSString *inflightKey;
 @property (nonatomic) NSTimeInterval inflightAt;
 @property (nonatomic) NSTimeInterval inflightTouchedAt;
-
-// 切歌去抖：新标题要连续稳定 1.2 秒才认。三方播放器（酷狗）的上报会抖，
-// 旧逻辑一抖就 clear + 重新取词，屏幕上的歌词就闪。
-@property (nonatomic) BOOL hasPendingTransition;
-@property (nonatomic, copy) NSString *pendingTitle;
-@property (nonatomic, copy) NSString *pendingArtist;
-@property (nonatomic) NSTimeInterval pendingDuration;
-@property (nonatomic) NSTimeInterval pendingElapsed;
-@property (nonatomic) double pendingRate;
-@property (nonatomic) NSTimeInterval pendingSince;
-
-/// 屏幕上这批歌词属于哪首歌。用它区分「已经换成新歌的歌词」和「还留着上一首的」。
-/// 没有它就没法在「切歌后旧歌词暂留、新歌词没到」这段时间里正确重试。
-@property (nonatomic, copy) NSString *lyricsTrackKey;
-@property (nonatomic) NSTimeInterval trackChangeAt;
 /// 已经提示过「这首歌被跳过」的曲目，避免每 3 秒弹一次
 @property (nonatomic, copy) NSString *blacklistNotifiedKey;
 
@@ -405,7 +390,7 @@ static void LFCheckInflight(void) {
     NSTimeInterval e = self.baseElapsed + (now - self.baseStamp) * self.baseRate;
     // 时长只用来兜「跑到歌末之后」这一种情况，而且必须留余量。
     // 三方 App 上报的 duration 经常是错的（试听版 / 带广告 / 报的是单曲时长），
-    // 无条件按它截断会让时间轴卡死在某个位置 —— 又是一种「歌词不走了」。
+    // 无条件按它截断会让时间轴卡死在某个位置 —— 又一种「歌词不走了」。
     if (self.currentDuration > 15.0 && e > self.currentDuration + 3.0) {
         e = self.currentDuration + 3.0;
     }
@@ -466,17 +451,6 @@ static void LFCheckInflight(void) {
         title  = [title isKindOfClass:[NSString class]]  ? LFNormalizeTrackName(title)  : @"";
         artist = [artist isKindOfClass:[NSString class]] ? LFNormalizeTrackName(artist) : @"";
 
-        // 歌手缺失时沿用上一次的值。
-        // 酷狗音乐这类三方 App 上报 NowPlayingInfo 时，标题和歌手并不是每次一起给：
-        // 同一个标题下，这一条带 artist、下一条不带，交替出现。
-        // 旧逻辑把「歌手由有变空」也判成换了歌 → clear + 重新取词 + 重建 →
-        // 屏幕上就是「一会儿有一会儿没有」地闪；Apple Music 上报是完整的，所以不闪。
-        // 判定换歌只能看标题，歌手只是附注。
-        if (title.length && !artist.length && s.currentArtist.length &&
-            [title isEqualToString:s.currentTitle]) {
-            artist = s.currentArtist;
-        }
-
         if (!title.length) {
             [s scheduleGracefulClear];
             return;
@@ -488,24 +462,46 @@ static void LFCheckInflight(void) {
         NSNumber *rtNum  = info ? d[(__bridge id)gMRPlaybackRate] : nil;
         NSTimeInterval duration = [durNum isKindOfClass:[NSNumber class]] ? durNum.doubleValue : 0;
 
-        if ([title isEqualToString:s.currentTitle]) {
-            // ---------- 同一首歌 ----------
-            // 只补全可能缺的字段，绝不 clear。clear 一次就是画面消失一次。
-            s.hasPendingTransition = NO;
-            s.pendingTitle = nil;
-            if (artist.length)   s.currentArtist = artist;
-            if (duration > 1.0)  s.currentDuration = duration;
-            // 故意不重算 currentTrackKey：它要用来和 lyricsTrackKey 比对。
-            // 酷狗的歌手是后补的（先报标题、再补歌手），如果这里跟着变 key，
-            // 就会被自己判成「歌词不属于这首歌」，于是反复重取 —— 又是一轮闪。
+        BOOL changed = ![title isEqualToString:s.currentTitle] ||
+                       ![artist isEqualToString:s.currentArtist];
 
-            // 只有「进度被明显拖动」才重新对齐，否则完全交给本地时间轴。
+        s.currentTitle    = title;
+        s.currentArtist   = artist;
+        s.currentDuration = duration;
+        s.currentTrackKey = [NSString stringWithFormat:@"%@_%@", title, artist ?: @""];
+
+        if (changed) {
+            // 换歌了：上一首的「罪证」不再有效，清掉。
+            // （如果上一首已经把系统搞崩，根本走不到这里 —— 标记会留在盘上，
+            //   下次启动就被隔离掉了。这正是我们要的效果。）
+            if (s.inflightKey.length && ![s.inflightKey isEqualToString:LFInflightKey(title, artist)]) {
+                s.inflightKey = nil;
+                s.inflightAt = 0;
+                [[NSFileManager defaultManager] removeItemAtPath:kLFInflight error:NULL];
+            }
+            LFTrace("track: %s | %s (dur %.0f)", title.UTF8String, artist.UTF8String, duration);
+            s.currentOffset = [[LFPreferences shared] offsetForTrackKey:s.currentTrackKey];
+            s.overlay.currentOffset = s.currentOffset;
+
+            s.lastMRElapsed = 0;
+            s.hasLastMR = NO;
+            [s rebaseElapsed:([elNum isKindOfClass:[NSNumber class]] ? elNum.doubleValue : 0)
+                        rate:([rtNum isKindOfClass:[NSNumber class]] ? rtNum.doubleValue : 1.0)];
+            if ([elNum isKindOfClass:[NSNumber class]]) {
+                s.lastMRElapsed = elNum.doubleValue;
+                s.hasLastMR = YES;
+            }
+
+            [s.overlay clear];          // 换歌：先把上一首撤掉
+            [s fetchLyricsForCurrent];
+        } else {
+            // 同一首歌：只有「进度被明显拖动」才重新对齐，否则完全交给本地时间轴。
             //
-            // 关键：这里必须先确认 elapsed 是「推进过的真值」。
+            // 关键：先确认 elapsed 是「推进过的真值」。
             // 解锁几十秒再回锁屏会走到这里（viewDidAppear → attachOverlayIfNeeded
             // → refreshNowPlaying），而 MediaRemote 里放的往往还是解锁前那次上报的
-            // 缓存值。原来的写法只看「差值 > 1.5s」，于是几十秒的差值把本地时间轴
-            // 硬拉回旧值 —— 你看到的「歌词还是上次的进度，然后从那里继续走」。
+            // 缓存值。原来只看「差值 > 1.5s」，几十秒的差值把本地时间轴硬拉回旧值 ——
+            // 表现就是「回到锁屏歌词还停在上次那个进度，然后从那里继续走」。
             if ([elNum isKindOfClass:[NSNumber class]] && s.hasBase) {
                 NSTimeInterval e = elNum.doubleValue;
                 if ([s mrElapsedIsFresh:e]) {
@@ -518,21 +514,6 @@ static void LFCheckInflight(void) {
                 }
             }
             [s.overlay show];
-        } else {
-            // ---------- 可能是切歌，也可能是上报抖动 ----------
-            // 要求「新标题连续出现 1.2 秒」才真的切：抖动只持续一两帧，切歌是持续的。
-            // 在确认之前旧歌词留在屏上，确认后由新歌词一次性替换 —— 全程不出现空白帧。
-            NSTimeInterval nowP = CACurrentMediaTime();
-            if (!s.hasPendingTransition || ![title isEqualToString:s.pendingTitle]) {
-                s.pendingTitle    = title;
-                s.pendingArtist   = artist;
-                s.pendingDuration = duration;
-                s.pendingElapsed  = [elNum isKindOfClass:[NSNumber class]] ? elNum.doubleValue : 0;
-                s.pendingRate     = [rtNum isKindOfClass:[NSNumber class]] ? rtNum.doubleValue : 1.0;
-                s.pendingSince    = nowP;
-                s.hasPendingTransition = YES;
-                LFTrace("pending: %s", title.UTF8String);
-            }
         }
 
         // 封面配色（只有用户主动开了「跟随封面取色」才做，默认白字，不白白烧 CPU）
@@ -596,7 +577,6 @@ static void LFCheckInflight(void) {
                     [s markInflight:key];
                     LFTrace("render begin");
                     [s.overlay setLyricTrack:t];
-                    s.lyricsTrackKey = s.currentTrackKey;   // 屏上这批歌词属于哪首歌
                     LFTrace("render end");
                     [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
                     LFTrace("render first update ok");
@@ -624,53 +604,10 @@ static void LFCheckInflight(void) {
     LFTrace("inflight: %s", key.UTF8String);
 }
 
-/// 切歌确认（去抖通过后调用）。
-/// 关键约定：**不 clear**。旧歌词留在屏上，等新歌词拿到后由 setLyricTrack 一次性替换，
-/// 全程没有空白帧 —— 这才是「不闪」的根本。真的拿不到，8 秒后由 timerTick 淡出。
-- (void)commitPendingTransition {
-    if (!self.hasPendingTransition || !self.pendingTitle.length) return;
-    NSString *title  = self.pendingTitle;
-    NSString *artist = self.pendingArtist ?: @"";
-    NSString *key    = LFInflightKey(title, artist);
-
-    self.hasPendingTransition = NO;
-    self.pendingTitle = nil;
-
-    // 换歌了：上一首的「罪证」不再有效，清掉。
-    // （如果上一首已经把系统搞崩，根本走不到这里 —— 标记会留在盘上，下次启动就被隔离。
-    //   而「持续刷新」保证了播到一半才崩也能被算到那首歌头上。）
-    if (self.inflightKey.length && ![self.inflightKey isEqualToString:key]) {
-        self.inflightKey = nil;
-        self.inflightAt = 0;
-        [[NSFileManager defaultManager] removeItemAtPath:kLFInflight error:NULL];
-    }
-    LFTrace("track: %s | %s (dur %.0f)", title.UTF8String, artist.UTF8String, self.pendingDuration);
-
-    self.currentTitle    = title;
-    self.currentArtist   = artist;
-    self.currentDuration = self.pendingDuration;
-    self.currentTrackKey = [NSString stringWithFormat:@"%@_%@", title, artist];
-    self.currentOffset   = [[LFPreferences shared] offsetForTrackKey:self.currentTrackKey];
-    self.overlay.currentOffset = self.currentOffset;
-
-    self.lastMRElapsed = 0;
-    self.hasLastMR = NO;
-    [self rebaseElapsed:self.pendingElapsed rate:self.pendingRate];
-    if (self.pendingElapsed > 0) {
-        self.lastMRElapsed = self.pendingElapsed;
-        self.hasLastMR = YES;
-    }
-
-    self.trackChangeAt = CACurrentMediaTime();
-    [self fetchLyricsForCurrent];
-}
-
 - (void)scheduleGracefulClear {
     if (self.graceTimer) return;
     __weak typeof(self) weakSelf = self;
-    // 12 秒宽限：酷狗这类 App 偶发一两条「没有标题」的上报很常见。
-    // 以前是 5 秒就清空，正好撞上它一次抽风，屏幕就黑一下。
-    self.graceTimer = [NSTimer timerWithTimeInterval:12.0 repeats:NO block:^(NSTimer *t) {
+    self.graceTimer = [NSTimer timerWithTimeInterval:5.0 repeats:NO block:^(NSTimer *t) {
         typeof(self) s = weakSelf;
         if (!s) return;
         s.graceTimer = nil;
@@ -680,7 +617,6 @@ static void LFCheckInflight(void) {
             if (!title.length) {
                 s.currentTitle = nil;
                 s.currentArtist = nil;
-                s.lyricsTrackKey = nil;
                 [s.overlay clear];
             }
         });
@@ -739,30 +675,11 @@ static void LFCheckInflight(void) {
         return;
     }
 
-    // 切歌去抖：新标题稳定满 1.2 秒才真的切过去。
-    // 抖动只持续一两帧，切歌是持续的 —— 这样酷狗那种时有时无的上报就不会触发重建。
-    if (self.hasPendingTransition) {
-        NSTimeInterval nowT = CACurrentMediaTime();
-        if (nowT - self.pendingSince > 1.2) {
-            [self commitPendingTransition];
-        }
-    }
-
-    // 歌词没拿到就重试（3 秒最多一次）。
-    // 注意这里不能只判断 hasLyrics：切歌后旧歌词还留在屏上（为了不闪），
-    // 所以 hasLyrics 仍是 YES。必须比较「屏上这批歌词属于哪首歌」。
-    BOOL lyricsMatchTrack = (self.lyricsTrackKey.length &&
-                             [self.lyricsTrackKey isEqualToString:self.currentTrackKey]);
-    if (!lyricsMatchTrack) {
+    // 歌词没拿到就重试（3 秒最多一次），修「开头有歌词、播一会儿就没了」
+    if (![self.overlay hasLyrics]) {
         NSTimeInterval now1 = CACurrentMediaTime();
         if (now1 - self.lyricFetchedAt > 3.0) {
             [self fetchLyricsForCurrent];
-        }
-        // 新歌词 8 秒都拿不到 → 别一直挂着上一首的歌词，淡出。
-        if (self.trackChangeAt > 0 && now1 - self.trackChangeAt > 8.0) {
-            self.trackChangeAt = 0;
-            self.lyricsTrackKey = nil;
-            [self.overlay clear];
         }
     }
 

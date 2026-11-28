@@ -58,7 +58,6 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic, strong) NSMutableArray<LFLyricRow *> *rows;
 @property (nonatomic, strong) CAGradientLayer *fadeMask;
 @property (nonatomic) BOOL wantVisible;
-@property (nonatomic) NSTimeInterval lastHideAt;
 @property (nonatomic) NSTimeInterval lastReassert;
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, strong) LFWeakProxy *linkProxy;
@@ -284,7 +283,6 @@ static const NSInteger kLFMaxRows = 500;
 
 - (void)hide {
     _wantVisible = NO;
-    _lastHideAt = CACurrentMediaTime();
     _link.paused = YES;
     [UIView animateWithDuration:0.2 animations:^{ self.alpha = 0; }];
 }
@@ -323,9 +321,6 @@ static const NSInteger kLFMaxRows = 500;
 - (void)reassertVisibility {
     if (!_rows.count) return;
     if (!self.window) return;      // 已经不在任何窗口里（比如已解锁），别硬拉
-    // 刚被 hide（解锁过渡里 viewWillDisappear 调的）就先别急着推回来。
-    // 两个动作互相覆盖的后果就是画面闪一下再回来 —— 解锁时特别明显。
-    if (!_wantVisible && CACurrentMediaTime() - _lastHideAt < 2.0) return;
     _wantVisible = YES;            // 锁屏在，就该看得见
 
     if (self.hidden) self.hidden = NO;
