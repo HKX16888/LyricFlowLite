@@ -21,6 +21,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) NSTimeInterval currentOffset;
 @property (nonatomic, strong, nullable) LFPalette *palette;
 
+/// 锁屏本体现在是不是真的在屏上。默认 YES。
+/// 从锁屏长按相机、解锁、全屏应用时置 NO —— 这时候 reassertVisibility 不许再把歌词
+/// 「救」回来，否则画面会浮在相机取景框上面（还点得着，很怪）。
+@property (nonatomic) BOOL lockScreenPresented;
+
 - (void)setLyricTrack:(nullable LFLyricTrack *)track;
 
 /// time 为「已叠加偏移」的播放时间

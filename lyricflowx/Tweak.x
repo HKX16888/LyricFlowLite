@@ -184,6 +184,11 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 @property (nonatomic) NSTimeInterval lyricFetchedAt;
 @property (nonatomic) NSTimeInterval lastReassert;
 
+/// 锁屏本体是不是真的在屏上（默认 YES）。
+/// 长按相机 / 解锁 / 全屏应用时置 NO，歌词层就不再每 0.5 秒把自己顶回可见 ——
+/// 否则打开相机后歌词会浮在取景框上面。
+@property (nonatomic) BOOL lockScreenPresented;
+
 + (instancetype)shared;
 - (void)startIfNeeded;
 - (void)attachOverlayIfNeeded;
@@ -204,6 +209,27 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ instance = [[LFManager alloc] init]; });
     return instance;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        // 默认当锁屏是显示的：第一次进锁屏时还没收到任何回调，别一上来就把歌词藏了
+        _lockScreenPresented = YES;
+    }
+    return self;
+}
+
+- (void)setLockScreenPresented:(BOOL)presented {
+    if (_lockScreenPresented == presented) return;
+    _lockScreenPresented = presented;
+    self.overlay.lockScreenPresented = presented;
+    if (presented) {
+        // 回到锁屏（相机退出 / 解锁后又锁上）：补铺一次再让它自己显示
+        [self attachOverlayIfNeeded];
+        [self.overlay show];
+    } else {
+        [self.overlay hide];
+    }
 }
 
 /// 只在锁屏真正出现之后调用（viewDidAppear）。绝不在 dylib 加载阶段调用 ——
@@ -380,7 +406,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
                     }
                 }
             }
-            [s.overlay show];
+            if (s.lockScreenPresented) [s.overlay show];
         }
 
         // 封面配色（只有用户主动开了「跟随封面取色」才做，默认白字，不白白烧 CPU）
@@ -585,6 +611,9 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 
 - (void)attachOverlayIfNeeded {
     if (!self.hostView) return;
+    // 锁屏不在屏上（长按相机 / 解锁 / 全屏应用）时别铺、更别往最上层抬 ——
+    // 一抬就会压在相机取景框上面
+    if (!self.lockScreenPresented) return;
     if (![LFPreferences shared].enabled) {
         [self.overlay removeFromSuperview];
         return;
@@ -659,12 +688,19 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 
 %hook CSCoverSheetViewController
 
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    // 锁屏要出现了：允许歌词层重新显示（相机退出、解锁后再锁屏都会走到这里）
+    @try { [LFManager shared].lockScreenPresented = YES; } @catch (__unused NSException *e) {}
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     @try {
         // 看门狗不再「撤防」：它靠心跳维持，运行中每 20 秒刷新一次时间戳。
         // 锁屏出现 ≠ 这一轮安全了 —— 真正把系统搞死的是之后渲染某首歌。
         [LFManager shared].hostView = self.view;
+        [LFManager shared].lockScreenPresented = YES;
         [[LFManager shared] startIfNeeded];
         [[LFManager shared] attachOverlayIfNeeded];
     } @catch (__unused NSException *e) {
@@ -674,7 +710,12 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
-    @try { [[LFManager shared].overlay hide]; } @catch (__unused NSException *e) {}
+    @try {
+        // 锁屏被推开（解锁 / 长按相机进相机 / 全屏应用）：
+        // 标记成「不在屏上」，挡住 0.5 秒一次的 reassert 把歌词又救回来。
+        // 之前只 hide 一次，0.5 秒后就被 reassert 顶回 alpha 1 —— 于是歌词浮在相机上面。
+        [LFManager shared].lockScreenPresented = NO;
+    } @catch (__unused NSException *e) {}
 }
 
 %end

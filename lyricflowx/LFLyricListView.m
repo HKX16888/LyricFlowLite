@@ -110,6 +110,7 @@ static const NSInteger kLFMaxRows = 500;
         _activeIndex = NSNotFound;
         _styledAnchor = NSNotFound;
         _rows = [NSMutableArray array];
+        _lockScreenPresented = YES;
 
         _scroll = [[UIScrollView alloc] initWithFrame:self.bounds];
         _scroll.backgroundColor = [UIColor clearColor];
@@ -356,10 +357,59 @@ static const NSInteger kLFMaxRows = 500;
     return NO;
 }
 
+/// 宿主里是不是叠着一个相机取景框（锁屏长按相机、控制中心里的相机快捷方式）。
+/// 相机在部分系统版本里是作为锁屏的子视图压上来的 —— 那种情况下锁屏并没有
+/// 「消失」，只是被盖住了，光看 window 判断不出来，得按画面找。
+/// 相机视图可能挂在宿主里（同一层），也可能直接挂在窗口上，所以两边都扫一遍，
+/// 只往下走 4 层、只认「差不多铺满屏幕」的那一层，别被小胶囊/按钮骗到。
+- (BOOL)hostShowsCamera {
+    UIView *host = self.superview;
+    UIWindow *win = self.window;
+    if (!host && !win) return NO;
+
+    NSMutableArray<UIView *> *queue = [NSMutableArray array];
+    if (host) [queue addObject:host];
+    if (win && win != host) [queue addObject:win];
+
+    CGSize screen = (win ?: host).bounds.size;
+    if (screen.width < 1 || screen.height < 1) return NO;
+
+    NSInteger guard = 0;
+    while (queue.count && guard++ < 400) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if (v == self) continue;                       // 别把自己扫进去
+
+        CGRect r = [v convertRect:v.bounds toView:win ?: host];
+        if (r.size.width >= screen.width * 0.85 && r.size.height >= screen.height * 0.60) {
+            NSString *cls = NSStringFromClass([v class]);
+            if ([cls rangeOfString:@"Camera" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [cls rangeOfString:@"Viewfinder" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [cls hasPrefix:@"CAM"] || [cls hasPrefix:@"PU"]) {
+                return YES;
+            }
+        }
+        for (UIView *sub in v.subviews) {
+            if (queue.count > 300) break;
+            [queue addObject:sub];
+        }
+    }
+    return NO;
+}
+
 /// 每 0.5 秒被管理器调用一次：把「我应该是可见的」这件事反复推回去。
 /// 锁屏上的 Now Playing 卡片会被系统重建、被别的插件压制、被原版 LyricFlow 的
 /// reassert 定时器顺手压掉，光靠一次性的 show 顶不住 —— 1.4.1 也是靠同一个套路活着。
 - (void)reassertVisibility {
+    // 第一道闸：锁屏本身已经不在屏上了（长按相机、解锁、全屏应用）。
+    // 以前这里只判断「我还在某个 window 里」—— 相机把锁屏推开的时候，
+    // 那个 window 还在，于是每 0.5 秒又把 alpha 顶回 1、还顺手 bringSubviewToFront，
+    // 结果就是歌词浮在相机取景框上面，看得见、也点得着。
+    if (!_lockScreenPresented || [self hostShowsCamera]) {
+        if (_wantVisible) [self hide];
+        return;
+    }
+
     // 先量一次播放器在哪 —— 触摸边界要用（见 touchLimitRatio）
     [self refreshPlayerTopY];
     if (!_rows.count) return;
@@ -397,6 +447,10 @@ static const NSInteger kLFMaxRows = 500;
         for (LFLyricRow *row in _rows) [row invalidateDistanceCache];
         [self applyActiveIndexAnimated:NO];
     }
+
+    // 相机退出 / 锁屏重新回到屏上：hide 时把 _wantVisible 置了 NO，这里自动接回来，
+    // 不用等下一次切歌或重建视图。
+    if (!_wantVisible) [self show];
 
     if (_link.paused && self.window) _link.paused = NO;
 }
