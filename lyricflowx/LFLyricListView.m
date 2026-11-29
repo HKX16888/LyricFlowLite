@@ -675,8 +675,12 @@ static BOOL LFClassLooksCamera(NSString *cls) {
         }
     }
 
-    if (cameraFront) away = YES;    // 相机明确在前台，这条不需要校准
-
+    if (cameraFront) {
+        // 相机明确在前台：这条是白名单，不存在误判，立刻收起来，不用等两次。
+        _probeAwayTicks = 2;
+        _probeAwayNow = YES;
+        return YES;
+    }
     if (!away) {
         _probeAwayTicks = 0;
         _probeAwayNow = NO;
