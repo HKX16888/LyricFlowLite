@@ -63,4 +63,4 @@ Author: 忘記也可以.
 Section: Tweaks
 Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)
 Architecture: iphoneos-arm64
-Version: 3.6.17
+Version: 3.6.18

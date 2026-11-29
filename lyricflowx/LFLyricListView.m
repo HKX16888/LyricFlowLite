@@ -696,6 +696,108 @@ static BOOL LFHasRemoteContent(UIView *v, int depth) {
     return nil;
 }
 
+static BOOL LFClassLooksCamera(NSString *cls);   // 定义在下面，这里先用
+
+#pragma mark - 触摸救援
+
+/// 触摸自检：在自己这块画面的中心做一次真正的 hitTest，看那个点最后归谁。
+/// 锁屏下拉 Spotlight 搜索再收起以后，系统会留一层铺满全屏的空壳压在我们上面：
+/// 歌词照样看得见，但所有触摸都被这层吃掉 —— 正是「能显示、点不动、
+/// 重新进一次锁屏才恢复」那个老 bug。
+/// 这个探针不看类名、不看透明度，只问一句「这个点到底归谁」，比任何猜测都直接。
+/// 返回 nil 表示没被挡（或者挡的就是我们自己）。注意即使在收起来的状态下也照测，
+/// 这样遮挡消失时能立刻知道自己该回来。
+- (UIView *)touchBlocker {
+    UIWindow *win = self.window;
+    UIView *probe = _viewport ?: self;
+    if (!win || !probe.window) return nil;
+    if (probe.bounds.size.width < 1 || probe.bounds.size.height < 1) return nil;
+    CGPoint p = [probe convertPoint:CGPointMake(CGRectGetMidX(probe.bounds),
+                                               CGRectGetMidY(probe.bounds))
+                            toView:win];
+    if (!CGRectContainsPoint(win.bounds, p)) return nil;
+    UIView *hit = [win hitTest:p withEvent:nil];
+    if (!hit || hit == self || [hit isDescendantOfView:self]) return nil;
+    if ([self isDescendantOfView:hit]) return nil;   // 命中的是我自己的祖先，不算被挡
+    return hit;
+}
+
+/// 两个视图最近的共同祖先（用来找准「压着我们那一支」挂在谁下面）。
+- (UIView *)commonAncestorWith:(UIView *)other {
+    if (!other) return nil;
+    NSMutableSet<UIView *> *chain = [NSMutableSet set];
+    for (UIView *v = self; v; v = v.superview) [chain addObject:v];
+    for (UIView *v = other; v; v = v.superview) {
+        if ([chain containsObject:v]) return v;
+    }
+    return nil;
+}
+
+/// 挡路的那一层是不是「相机取景框」这种真画面？
+/// 只认铺满全屏、而且是远程视图 / 场景宿主 / 相机类名的那一支；
+/// 媒体播放器那一支直接排除（MediaRemoteUI 的类名里也有 Remote，
+/// 认错就会把锁屏歌词整块藏掉）。
+- (BOOL)looksLikeCameraSurface:(UIView *)v {
+    if (!v || !self.window) return NO;
+    if (_playerCardView &&
+        (v == _playerCardView || [v isDescendantOfView:_playerCardView] ||
+         [_playerCardView isDescendantOfView:v])) {
+        return NO;
+    }
+    UIView *cur = v;
+    for (int depth = 0; cur && depth < 6; depth++, cur = cur.superview) {
+        if ([cur isKindOfClass:[UIWindow class]]) break;
+        if (!LFCoversScreenRect(cur, self.window)) continue;   // 小卡片不算，继续往上找
+        if (LFClassLooksCamera(NSStringFromClass([cur class]))) return YES;
+        NSString *lower = [NSStringFromClass([cur class]) lowercaseString];
+        if ([lower rangeOfString:@"remote"].location != NSNotFound) return YES;
+        if ([lower rangeOfString:@"hosting"].location != NSNotFound) return YES;
+        if (LFHasRemoteContent(cur, 1)) return YES;
+    }
+    return NO;
+}
+
+/// 抬到自己这一支的最上层；同层抬不动（被别的分支压着）就往上找共同祖先，
+/// 把歌词整块挪到那一支上面去。挪之前先按窗口坐标换算好 frame，
+/// 所以换父视图不会跑位置。
+- (BOOL)raiseAboveBlocker:(UIView *)blocker {
+    UIView *host = self.superview;
+    if (!host) return NO;
+    [host bringSubviewToFront:self];
+    UIView *still = [self touchBlocker];
+    if (!still) return YES;
+
+    UIView *common = [self commonAncestorWith:still];
+    if (!common || common == self) return NO;
+    UIView *branch = still;
+    while (branch.superview && branch.superview != common) branch = branch.superview;
+    if (branch.superview != common) return NO;
+    if (self.superview == common) {
+        NSArray<UIView *> *subs = common.subviews;
+        NSUInteger si = [subs indexOfObjectIdenticalTo:self];
+        NSUInteger bi = [subs indexOfObjectIdenticalTo:branch];
+        if (si != NSNotFound && bi != NSNotFound && si > bi) return YES;
+    }
+    CGRect frame = [self convertRect:self.bounds toView:common];
+    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+        !isfinite(frame.size.width) || !isfinite(frame.size.height)) {
+        return NO;
+    }
+    [self removeFromSuperview];
+    self.frame = frame;
+    [common insertSubview:self aboveSubview:branch];
+    return YES;
+}
+
+/// 一帧内直接收起来（不做淡出动画）：被覆盖物压住时就该立刻消失，
+/// 淡出会让画面先亮一下，看起来像闪。
+- (void)hideForCover {
+    _wantVisible = NO;
+    _link.paused = YES;
+    [self.layer removeAllAnimations];
+    self.alpha = 0;
+}
+
 /// 宿主里是不是叠着一个相机取景框（锁屏长按相机、控制中心里的相机快捷方式）。
 /// 相机在部分系统版本里是作为锁屏的子视图压上来的 —— 那种情况下锁屏并没有
 /// 「消失」，只是被盖住了，光看 window 判断不出来，得按画面找。
@@ -875,43 +977,33 @@ static BOOL LFClassLooksCamera(NSString *cls) {
     _scroll.userInteractionEnabled = YES;
     _scroll.scrollEnabled = YES;
 
-    // 层级自检：从锁屏下拉 Spotlight 搜索再回来时，系统会把播放器那套视图重新插到我们上面。
-    // 上面那层是透明的，所以歌词照样看得见，但所有触摸都被它吃掉了 ——
-    // 表现正是「能显示、点不动、也滑不动」，回桌面再拉一次控制中心触发重建才恢复。
+    // 层级自检（两个老 bug 正好相反，必须分开处理）：
+    //   · 相机那个 bug：我们每 0.5 秒把自己抬到最上层，正好抬到后插进来的取景框上面，
+    //     所以歌词一直浮着。1.4.1 全程不抬（bringSubviewToFront 一次都没调过），
+    //     相机插进来自然盖住他 —— 但他因此中了另一个 bug：锁屏下拉 Spotlight 搜索
+    //     留下的透明空壳压在上面，歌词看得见、点不动，重新进锁屏才恢复。
+    //   两个 bug 是同一件事的两面（谁在最上层），所以不能只学他一半，得分情况：
     //
-    // 但「每 0.5 秒把自己抬到最上层」正是相机那个 bug 的根源：
-    // 锁屏相机是后插进 cover sheet 的一个铺满全屏的子视图，本来就在我们上面，
-    // 我们一抬就把歌词压到取景框上，而且抬一次就一直亮着。
-    // 1.4.1 里根本没有 bringSubviewToFront（整个二进制一次都没调过），
-    // 他只在注册的时候 insertSubview:atIndex: 定好位置，相机后插进来自然盖住歌词。
-    // 所以这里改成分情况：上面是铺满全屏的交互层（相机/搜索/通知中心）就不再往上抬，
-    // 反而把自己挪到它下面；只有上面是那种不吃触摸的普通容器时才抬回来。
+    // 分三步走，而且每一步都靠「实物」判断，不靠类名猜：
+    //   ① 相机预建在我们下面 → 主动钻到它下面，让它真的盖住；
+    //   ② 有东西压着我们，而且是取景框那种真画面 → 收起来；
+    //   ③ 有东西压着我们，但只是系统留下的一层空壳（下拉搜索/通知中心之后
+    //      那层透明容器，它照样吃触摸）→ 抬回它上面，让手指能摸到。
+    // ③ 就是那个「歌词看得见、点不动，重新进锁屏才恢复」的老 bug 的解法；
+    // 1.4.1 从来不抬层级，所以它同样中招 —— 我们不能只学他一半。
     UIView *host = self.superview;
-    if (host && host.subviews.lastObject != self && ![LFLyricListView hostShowsSearch:host]) {
-        NSInteger cover = [self coverLevelAboveSelf];
-        if (cover == 2) {
-            // 更上层压着整块全屏界面（跨分支的相机）：动不了层级，先收起来
-            if (_wantVisible) [self hide];
-            return;
-        }
-        if (cover == 1) {
-            UIView *blocker = [self fullScreenBlockerAboveSelf:host];
-            if (blocker) {
-                // 已经在它下面了就不用再挪，免得每个心跳都插一次
-                NSArray<UIView *> *subs = host.subviews;
-                NSUInteger bi = [subs indexOfObjectIdenticalTo:blocker];
-                NSUInteger si = [subs indexOfObjectIdenticalTo:self];
-                if (bi != NSNotFound && si != NSNotFound && si > bi) {
-                    [host insertSubview:self belowSubview:blocker];
-                }
-            }
+    if (host) {
+        UIView *below = [self remoteCoverJustBelowSelf:host];
+        if (below) {
+            [host insertSubview:self belowSubview:below];
         } else {
-            UIView *below = [self remoteCoverJustBelowSelf:host];
-            if (below) {
-                // 相机压在我们下面：钻到它下面去，让它真正盖住歌词
-                [host insertSubview:self belowSubview:below];
-            } else {
-                [host bringSubviewToFront:self];
+            UIView *blocker = [self touchBlocker];
+            if (blocker) {
+                if ([self looksLikeCameraSurface:blocker] || _probeAwayNow) {
+                    [self hideForCover];
+                    return;
+                }
+                [self raiseAboveBlocker:blocker];
             }
         }
     }
