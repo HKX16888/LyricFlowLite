@@ -22,6 +22,95 @@ static id LFMakeBlurFilter(CGFloat radius) {
     return filter;
 }
 
+/// 用 TextKit 量出每个字形簇在「标签里的横坐标」，再算出整段文字占多宽、
+/// 在标签框里从哪开始（居中/右对齐时前面有空白）。
+/// 正文和副歌词共用：两边的字数、字重、缩放比都不一样，必须各量一份。
+static void LFMeasureGlyphEdges(NSAttributedString *as,
+                                NSString *text,
+                                CGFloat maxWidth,
+                                NSTextAlignment align,
+                                NSArray<NSNumber *> **outEdges,
+                                CGFloat *outW,
+                                CGFloat *outX) {
+    if (outEdges) *outEdges = nil;
+    if (outW) *outW = maxWidth;
+    if (outX) *outX = 0.0;
+    if (!as.length || !text.length) return;
+
+    NSTextStorage *ts = [[NSTextStorage alloc] initWithAttributedString:as];
+    NSLayoutManager *lm = [NSLayoutManager new];
+    [ts addLayoutManager:lm];
+
+    NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)];
+    tc.lineFragmentPadding = 0.0;      // UILabel 左右没有额外的文字内边距
+    tc.maximumNumberOfLines = 1;
+    tc.lineBreakMode = NSLineBreakByClipping;
+    [lm addTextContainer:tc];
+    [lm ensureLayoutForTextContainer:tc];
+
+    CGFloat layoutW = [lm usedRectForTextContainer:tc].size.width;
+    if (!isfinite(layoutW) || layoutW <= 1.0) return;
+
+    // 标签开了 adjustsFontSizeToFitWidth：超宽时 UILabel 会整行等比缩字。
+    // 不跟着缩的话，边缘会越走越靠前，长句后半段就对不上了。
+    CGFloat scale = (layoutW > maxWidth && maxWidth > 1.0) ? (maxWidth / layoutW) : 1.0;
+
+    NSMutableArray<NSNumber *> *edges = [NSMutableArray array];
+    NSUInteger i = 0, len = text.length;
+    while (i < len) {
+        NSRange cr = [text rangeOfComposedCharacterSequenceAtIndex:i];
+        NSRange gr = [lm glyphRangeForCharacterRange:cr actualCharacterRange:NULL];
+        CGFloat x = 0.0;
+        if (gr.length > 0) {
+            CGRect r = [lm boundingRectForGlyphRange:gr inTextContainer:tc];
+            if (isfinite(r.origin.x)) x = r.origin.x;
+        }
+        [edges addObject:@(MAX(0.0, x * scale))];
+        i = NSMaxRange(cr);
+    }
+    // 最后补一个「整行右边缘」，保证进度 100% 时最后一个字也被完整点亮
+    [edges addObject:@(MIN(layoutW * scale, maxWidth))];
+
+    CGFloat tw = MIN(layoutW * scale, maxWidth);
+    if (!isfinite(tw) || tw < 1.0) return;
+
+    if (outEdges) *outEdges = edges;
+    if (outW) *outW = tw;
+
+    CGFloat tx = 0.0;
+    if (align == NSTextAlignmentCenter) {
+        tx = (maxWidth - tw) / 2.0;
+    } else if (align == NSTextAlignmentRight) {
+        tx = maxWidth - tw;
+    }
+    if (outX) *outX = MAX(0.0, tx);
+}
+
+/// 把「唱到第几个字」（0~1）换算成遮罩右缘的 x。
+/// 段内线性插值 —— 一个字的时长里边缘也在走，看着是连续推进；
+/// 但每个字的边界一定落在真实字距上，不会跑到半个字中间去。
+static CGFloat LFSweepEdge(NSArray<NSNumber *> *edges, CGFloat totalW, CGFloat progress) {
+    if (!isfinite(progress)) progress = 0.0;
+    progress = MIN(MAX(progress, 0.0), 1.0);
+
+    NSUInteger n = edges.count;
+    if (n < 2) return totalW * progress;
+    if (progress <= 0.0) return 0.0;
+    if (progress >= 1.0) return totalW;
+
+    CGFloat units = (CGFloat)(n - 1);       // 字（字形簇）的个数
+    CGFloat pos = progress * units;
+    NSUInteger i = (NSUInteger)floor(pos);
+    if (i >= n - 1) return totalW;
+
+    CGFloat frac = pos - (CGFloat)i;
+    CGFloat a = edges[i].doubleValue;
+    CGFloat b = edges[i + 1].doubleValue;
+    CGFloat x = a + (b - a) * frac;
+    if (!isfinite(x)) return 0.0;
+    return MIN(MAX(x, 0.0), totalW);
+}
+
 @implementation LFLyricRow {
     UIView *_scaleContainer;
     UILabel *_baseLabel;
@@ -66,6 +155,13 @@ static id LFMakeBlurFilter(CGFloat radius) {
     /// 再用 CAShapeLayer 当遮罩。我们这里只借它的位置表，遮罩仍旧用一个矩形 ——
     /// 关键差别是「边缘落在字与字之间」，而不是「字数百分比 × 整行宽度」。
     NSArray<NSNumber *> *_glyphEdges;
+    /// 副歌词（翻译）自己的一套扫光：它的字数、字宽、居中位置都和正文无关，
+    /// 1.4.1 里副歌词也是逐字亮起来的，所以必须单独量一份位置表、单独一条遮罩。
+    UILabel *_transSweepLabel;
+    CALayer *_transSweepMask;
+    NSArray<NSNumber *> *_transEdges;
+    CGFloat _transSweepW;
+    CGFloat _transSweepX;
     BOOL _collapsed;
 }
 
@@ -111,6 +207,20 @@ static id LFMakeBlurFilter(CGFloat radius) {
         _translationLabel.lineBreakMode = NSLineBreakByClipping;
         _translationLabel.backgroundColor = [UIColor clearColor];
         [_scaleContainer addSubview:_translationLabel];
+
+        // 副歌词的扫光层：压在翻译上面，用遮罩从左往右揭开（默认藏着）
+        _transSweepLabel = [UILabel new];
+        _transSweepLabel.numberOfLines = 1;
+        _transSweepLabel.adjustsFontSizeToFitWidth = YES;
+        _transSweepLabel.minimumScaleFactor = 0.7;
+        _transSweepLabel.lineBreakMode = NSLineBreakByClipping;
+        _transSweepLabel.backgroundColor = [UIColor clearColor];
+        _transSweepLabel.hidden = YES;
+        [_scaleContainer addSubview:_transSweepLabel];
+
+        _transSweepMask = [CALayer layer];
+        _transSweepMask.backgroundColor = [UIColor whiteColor].CGColor;
+        _transSweepLabel.layer.mask = _transSweepMask;
 
         _baseText = line.text ?: @"";
         _transText = line.translation;
@@ -195,7 +305,18 @@ static id LFMakeBlurFilter(CGFloat radius) {
     // 所以先归零变换、按干净坐标摆好，再把缩放加回去。
     _scaleContainer.transform = CGAffineTransformIdentity;
     self.frame = CGRectMake(self.frame.origin.x, self.frame.origin.y, width, rowH);
-    _scaleContainer.frame = CGRectMake(0, 0, width, rowH);
+
+    // 缩放锚点必须跟着对齐方式走。
+    // 以前固定按中心缩放：左对齐排版里，当前行 scale 1.00、上一行 0.95、再往上 0.88，
+    // 缩小的那一行左右两端同时往中间收 —— 左缘于是被推右了十几二十点，
+    // 整列歌词看起来就是「上下几行没有完全左对齐」、一行一行往里退。
+    // 锚在左缘缩放，无论远近左边缘都钉死在同一条线上，和 1.4.1 的观感一致。
+    CGFloat ax = 0.5;
+    if (align == NSTextAlignmentLeft) ax = 0.0;
+    else if (align == NSTextAlignmentRight) ax = 1.0;
+    _scaleContainer.bounds = CGRectMake(0, 0, width, rowH);
+    _scaleContainer.layer.anchorPoint = CGPointMake(ax, 0.5);
+    _scaleContainer.layer.position = CGPointMake(width * ax, rowH / 2.0);
 
     _baseLabel.frame = CGRectMake(_inset, _vpad, _textWidth, _mainHeight);
     _sweepLabel.frame = _baseLabel.frame;
@@ -203,9 +324,38 @@ static id LFMakeBlurFilter(CGFloat radius) {
     // 量出每个字在标签里的确切位置：扫光的边缘按这张表走，
     // 中英混排、带标点的句子才不会和正在唱的字错开。
     [self rebuildGlyphEdgesWithAlignment:align];
-    _translationLabel.frame = CGRectMake(_inset, _vpad + _mainHeight + 4, _textWidth, _transHeight);
-    _translationLabel.font = _transFont;
-    _translationLabel.text = _transText;
+
+    // 副歌词：以前只设了 font/text，没设对齐 —— UILabel 默认左对齐，
+    // 于是正文居中的时候副歌词贴在左边（截图里「唯你爱最珍贵」就是这么歪的）。
+    NSMutableParagraphStyle *tps = [NSMutableParagraphStyle new];
+    tps.alignment = align;
+    tps.lineBreakMode = NSLineBreakByClipping;
+    NSAttributedString *transAS = _transText.length
+        ? [[NSAttributedString alloc] initWithString:_transText
+                                          attributes:@{ NSFontAttributeName: _transFont,
+                                                        NSParagraphStyleAttributeName: tps }]
+        : nil;
+
+    CGRect transFrame = CGRectMake(_inset, _vpad + _mainHeight + 4, _textWidth, _transHeight);
+    _translationLabel.attributedText = transAS;
+    _translationLabel.textAlignment = align;
+    _translationLabel.frame = transFrame;
+
+    _transSweepLabel.attributedText = transAS;
+    _transSweepLabel.textAlignment = align;
+    _transSweepLabel.frame = transFrame;
+
+    _transEdges = nil;
+    _transSweepW = 0.0;
+    _transSweepX = 0.0;
+    if (transAS.length) {
+        NSArray<NSNumber *> *te = nil;
+        CGFloat tw = 0.0, tx = 0.0;
+        LFMeasureGlyphEdges(transAS, _transText, _textWidth, align, &te, &tw, &tx);
+        _transEdges = te;
+        _transSweepW = tw;
+        _transSweepX = tx;
+    }
 
     CGFloat keep = (_appliedScale > 0.01) ? _appliedScale : 1.0;
     _scaleContainer.transform = CGAffineTransformMakeScale(keep, keep);
@@ -224,81 +374,24 @@ static id LFMakeBlurFilter(CGFloat radius) {
     _sweepTextW = _textWidth;
     _sweepTextX = 0.0;
 
-    NSAttributedString *as = _baseLabel.attributedText;
-    if (!_baseText.length || as.length == 0) return;
-
-    NSTextStorage *ts = [[NSTextStorage alloc] initWithAttributedString:as];
-    NSLayoutManager *lm = [NSLayoutManager new];
-    [ts addLayoutManager:lm];
-
-    NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)];
-    tc.lineFragmentPadding = 0.0;      // UILabel 左右没有额外的文字内边距
-    tc.maximumNumberOfLines = 1;
-    tc.lineBreakMode = NSLineBreakByClipping;
-    [lm addTextContainer:tc];
-    [lm ensureLayoutForTextContainer:tc];
-
-    CGFloat layoutW = [lm usedRectForTextContainer:tc].size.width;
-    if (!isfinite(layoutW) || layoutW <= 1.0) return;
-
-    // 标签开了 adjustsFontSizeToFitWidth：超宽时 UILabel 会整行等比缩字。
-    // 不跟着缩的话，边缘会越走越靠前，长句后半段就对不上了。
-    CGFloat scale = (layoutW > _textWidth && _textWidth > 1.0) ? (_textWidth / layoutW) : 1.0;
-
-    NSMutableArray<NSNumber *> *edges = [NSMutableArray array];
-    NSUInteger i = 0, len = _baseText.length;
-    while (i < len) {
-        NSRange cr = [_baseText rangeOfComposedCharacterSequenceAtIndex:i];
-        NSRange gr = [lm glyphRangeForCharacterRange:cr actualCharacterRange:NULL];
-        CGFloat x = 0.0;
-        if (gr.length > 0) {
-            CGRect r = [lm boundingRectForGlyphRange:gr inTextContainer:tc];
-            if (isfinite(r.origin.x)) x = r.origin.x;
-        }
-        [edges addObject:@(MAX(0.0, x * scale))];
-        i = NSMaxRange(cr);
-    }
-    // 最后补一个「整行右边缘」，保证进度 100% 时最后一个字也被完整点亮
-    [edges addObject:@(MIN(layoutW * scale, _textWidth))];
-
-    CGFloat tw = MIN(layoutW * scale, _textWidth);
-    if (!isfinite(tw) || tw < 1.0) return;
+    NSArray<NSNumber *> *edges = nil;
+    CGFloat tw = 0.0, tx = 0.0;
+    LFMeasureGlyphEdges(_baseLabel.attributedText, _baseText, _textWidth, align, &edges, &tw, &tx);
+    if (!edges.count) return;
 
     _glyphEdges = edges;
     _sweepTextW = tw;
-
-    CGFloat tx = 0.0;
-    if (align == NSTextAlignmentCenter) {
-        tx = (_textWidth - tw) / 2.0;
-    } else if (align == NSTextAlignmentRight) {
-        tx = _textWidth - tw;
-    }
-    _sweepTextX = MAX(0.0, tx);
+    _sweepTextX = tx;
 }
 
-/// 把「唱到第几个字」（0~1）换算成遮罩右缘的 x。
-/// 段内线性插值 —— 一个字的时长里边缘也在走，看着是连续推进；
-/// 但每个字的边界一定落在真实字距上，不会跑到半个字中间去。
+/// 正文用
 - (CGFloat)sweepEdgeXForProgress:(CGFloat)progress {
-    if (!isfinite(progress)) progress = 0.0;
-    progress = MIN(MAX(progress, 0.0), 1.0);
+    return LFSweepEdge(_glyphEdges, _sweepTextW, progress);
+}
 
-    NSUInteger n = _glyphEdges.count;
-    if (n < 2) return _sweepTextW * progress;
-    if (progress <= 0.0) return 0.0;
-    if (progress >= 1.0) return _sweepTextW;
-
-    CGFloat units = (CGFloat)(n - 1);       // 字（字形簇）的个数
-    CGFloat pos = progress * units;
-    NSUInteger i = (NSUInteger)floor(pos);
-    if (i >= n - 1) return _sweepTextW;
-
-    CGFloat frac = pos - (CGFloat)i;
-    CGFloat a = _glyphEdges[i].doubleValue;
-    CGFloat b = _glyphEdges[i + 1].doubleValue;
-    CGFloat x = a + (b - a) * frac;
-    if (!isfinite(x)) return 0.0;
-    return MIN(MAX(x, 0.0), _sweepTextW);
+/// 副歌词用
+- (CGFloat)transSweepEdgeXForProgress:(CGFloat)progress {
+    return LFSweepEdge(_transEdges, _transSweepW, progress);
 }
 
 - (NSTextAlignment)alignmentForMode:(NSInteger)mode {
@@ -348,6 +441,10 @@ static id LFMakeBlurFilter(CGFloat radius) {
     _translationLabel.alpha = 0.82;
     _translationLabel.hidden = !(active && prefs.showTranslation && _transText.length > 0);
 
+    // 副歌词的扫光层：只有「当前行 + 开了卡拉OK + 这一行确实是逐字信息」才亮出来
+    _transSweepLabel.textColor = palette.activeColor;
+    _transSweepLabel.hidden = !(karaoke && !_translationLabel.hidden);
+
     // —— 发光 ——
     // 1.4.1 的当前行是「亮起来」的：字的外面一圈同色柔光，像发光字；
     // 我们之前所有行只打了一圈黑色投影（那是为了压住浅色壁纸），所以白字就是实心白，
@@ -391,10 +488,21 @@ static id LFMakeBlurFilter(CGFloat radius) {
         _sweepLabel.layer.shadowOpacity = 0.0;
     }
 
-    _translationLabel.layer.shadowColor = darkShadow.CGColor;
-    _translationLabel.layer.shadowOffset = CGSizeMake(0, 0.5);
-    _translationLabel.layer.shadowRadius = 3.0;
-    _translationLabel.layer.shadowOpacity = 0.8;
+    // 副歌词的发光：跟着正文走。当前行给它一圈柔光（和 1.4.1 一样整句是"亮"的），
+    // 其它行保持原来的淡黑投影用来压住浅色壁纸。
+    if (active) {
+        _translationLabel.layer.shadowColor = softGlow.CGColor;
+        _translationLabel.layer.shadowOffset = CGSizeZero;
+        _translationLabel.layer.shadowRadius = 5.0;
+        _translationLabel.layer.shadowOpacity = 0.55;
+    } else {
+        _translationLabel.layer.shadowColor = darkShadow.CGColor;
+        _translationLabel.layer.shadowOffset = CGSizeMake(0, 0.5);
+        _translationLabel.layer.shadowRadius = 3.0;
+        _translationLabel.layer.shadowOpacity = 0.8;
+    }
+    // 扫光层同样不能自带发光：它被矩形遮罩一刀切开，边缘会留一条会移动的亮直缝
+    _transSweepLabel.layer.shadowOpacity = 0.0;
 
     [self updateSweepMaskFrame];
 }
@@ -549,10 +657,16 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
     if (!karaoke) {
         if (_sweepLabel.hidden == NO) _sweepLabel.hidden = YES;
+        if (_transSweepLabel.hidden == NO) _transSweepLabel.hidden = YES;
         if (active) _baseLabel.textColor = (_palette ?: [LFPalette defaultPalette]).activeColor;
+        [self updateSweepMaskFrame];   // 顺带把两条遮罩都归零
         return;
     }
     if (_sweepLabel.hidden) _sweepLabel.hidden = NO;
+    // 副歌词跟着一起扫：正文这一行有逐字信息、翻译也显示着，才把它亮出来
+    if (prefs.showTranslation && _transText.length > 0 && _transEdges.count > 1) {
+        _transSweepLabel.hidden = NO;
+    }
     [self updateSweepMaskFrameAnimated:YES];
 }
 
@@ -563,6 +677,11 @@ static id LFMakeBlurFilter(CGFloat radius) {
 /// 扫光进度是 0.1 秒推一次的，直接设 frame 会一格一格跳（尤其在长句上很明显）。
 /// 这里给遮罩宽度加一段线性补间，10Hz 的输入也能看成连续推进。
 - (void)updateSweepMaskFrameAnimated:(BOOL)animated {
+    [self updateMainSweepMaskAnimated:animated];
+    [self updateTransSweepMaskAnimated:animated];
+}
+
+- (void)updateMainSweepMaskAnimated:(BOOL)animated {
     if (_sweepLabel.hidden) {
         _sweepMask.frame = CGRectZero;
         return;
@@ -594,6 +713,40 @@ static id LFMakeBlurFilter(CGFloat radius) {
         [CATransaction setDisableActions:YES];
     }
     _sweepMask.frame = CGRectMake(tx, 0, edge, b.size.height);
+    [CATransaction commit];
+}
+
+/// 副歌词的遮罩：同一套算法，只是查的是副歌词自己的位置表。
+/// 它的字数通常比正文少，用同一进度比例推进，看着就是「跟着正文一起扫完」。
+- (void)updateTransSweepMaskAnimated:(BOOL)animated {
+    if (_transSweepLabel.hidden || _transEdges.count < 2) {
+        _transSweepMask.frame = CGRectZero;
+        return;
+    }
+    CGFloat progress = _karaokeActive ? _karaokeProgress : 1.0;
+    if (!isfinite(progress)) progress = 0;
+    progress = MIN(MAX(progress, 0.0), 1.0);
+
+    CGRect b = _transSweepLabel.bounds;
+    if (b.size.width < 1 || b.size.height < 1) {
+        _transSweepMask.frame = CGRectZero;
+        return;
+    }
+    CGFloat tx = MIN(MAX(_transSweepX, 0.0), b.size.width);
+    CGFloat edge = [self transSweepEdgeXForProgress:progress];
+    if (!isfinite(edge) || edge < 0.0) edge = 0.0;
+    if (edge > b.size.width - tx) edge = MAX(0.0, b.size.width - tx);
+
+    [CATransaction begin];
+    if (animated) {
+        [CATransaction setDisableActions:NO];
+        [CATransaction setAnimationDuration:0.13];
+        [CATransaction setAnimationTimingFunction:
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]];
+    } else {
+        [CATransaction setDisableActions:YES];
+    }
+    _transSweepMask.frame = CGRectMake(tx, 0, edge, b.size.height);
     [CATransaction commit];
 }
 

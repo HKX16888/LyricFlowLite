@@ -41,6 +41,28 @@ static NSUserDefaults *LFDefaults(void) {
 - (PSSpecifier *)specifierAtIndexPath:(NSIndexPath *)indexPath;
 @end
 
+/// 把「当前选中项」的标题刷到单元格上。
+/// PSButtonCell 的标题是加载 plist 时从 name 抓的，用 tintColor 画成蓝色，
+/// 而且 reloadSpecifier 之后也不一定重新取字 —— 所以这里直接找到那颗 UILabel
+/// 改文本 + 改颜色，任何系统版本上都能立刻看到新值。
+static void LFApplyRowTitle(UIView *view, NSString *text) {
+    if (!view || !text.length) return;
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *l = (UILabel *)view;
+        if (l.text.length) {
+            l.text = text;
+            l.textColor = [UIColor labelColor];
+        }
+    } else if ([view isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)view;
+        if ([[b titleForState:UIControlStateNormal] length]) {
+            [b setTitle:text forState:UIControlStateNormal];
+            [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        }
+    }
+    for (UIView *sub in view.subviews) LFApplyRowTitle(sub, text);
+}
+
 @implementation LFPRootListController
 
 - (NSArray *)specifiers {
@@ -58,14 +80,38 @@ static NSUserDefaults *LFDefaults(void) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self refreshChoiceLabels];
+    [self refreshChoiceRows];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     // 从二级选择页返回时，viewWillAppear 里刚设的 label 有时候还没落到单元格上，
     // 表格也没完全就绪。这里再刷一次，保证外面那行标题一定是新值。
-    [self refreshChoiceLabels];
+    [self refreshChoiceRows];
+}
+
+/// 每行真正画出来之前再校一遍：不管 PL 内部怎么复用单元格、怎么缓存标题，
+/// 这一行显示的永远是当前设置值（蓝色也在这里被换回普通文字色）。
+- (void)tableView:(UITableView *)tableView
+  willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *spec = nil;
+    if ([self respondsToSelector:@selector(specifierAtIndexPath:)]) {
+        spec = [self specifierAtIndexPath:indexPath];
+    }
+    NSString *title = spec ? [self choiceTitleForSpecifier:spec] : nil;
+    if (!title) return;
+    if (![[spec propertyForKey:@"label"] isEqual:title]) {
+        [spec setProperty:title forKey:@"label"];
+    }
+    LFApplyRowTitle(cell, title);
+    if (cell.textLabel.text.length) {
+        cell.textLabel.text = title;
+        cell.textLabel.textColor = [UIColor labelColor];
+        if (cell.textLabel.bounds.size.width > cell.contentView.bounds.size.width * 0.55) {
+            cell.textLabel.textAlignment = NSTextAlignmentLeft;
+        }
+    }
 }
 
 /// 兜底：不依赖 PL 的按钮派发，直接在「这一行被选中」时处理。
@@ -180,36 +226,49 @@ static NSUserDefaults *LFDefaults(void) {
 }
 
 /// 把「当前选中项」写回按钮标题，回到设置页一眼就能看出选的是什么。
+/// 返回 nil 表示这一行不是选择项。
+- (NSString *)choiceTitleForSpecifier:(PSSpecifier *)s {
+    NSString *action = [s propertyForKey:@"action"];
+    if (![action isKindOfClass:[NSString class]]) return nil;
+
+    if ([action isEqualToString:@"pickDisplayMode"]) {
+        NSInteger v = [self integerPreferenceForKey:@"displayMode" fallback:1];
+        if (v < 1 || v > 3) v = 1;
+        return [NSString stringWithFormat:@"歌词排版：%@", LFDisplayModeTitles()[v - 1]];
+    }
+    if ([action isEqualToString:@"pickFontFamily"]) {
+        NSInteger v = [self integerPreferenceForKey:@"lyricFontFamily" fallback:0];
+        if (v < 0 || v > 4) v = 0;
+        return [NSString stringWithFormat:@"歌词字体：%@", LFFontFamilyTitles()[v]];
+    }
+    if ([action isEqualToString:@"pickFontWeight"]) {
+        NSInteger raw = [self integerPreferenceForKey:@"lyricFontWeight" fallback:600];
+        NSInteger idx = (NSInteger)[LFFontWeightValues() indexOfObject:@(raw)];
+        if (idx == (NSInteger)NSNotFound || idx < 0) idx = 3;
+        return [NSString stringWithFormat:@"字体粗细：%@", LFFontWeightTitles()[idx]];
+    }
+    return nil;
+}
+
 - (void)refreshChoiceLabels {
     for (PSSpecifier *s in [self specifiers]) {
-        NSString *action = [s propertyForKey:@"action"];
-        if (![action isKindOfClass:[NSString class]]) continue;
-
-        NSString *label = nil;
-        if ([action isEqualToString:@"pickDisplayMode"]) {
-            NSInteger v = [self integerPreferenceForKey:@"displayMode" fallback:1];
-            if (v < 1 || v > 3) v = 1;
-            label = [NSString stringWithFormat:@"歌词排版：%@", LFDisplayModeTitles()[v - 1]];
-        } else if ([action isEqualToString:@"pickFontFamily"]) {
-            NSInteger v = [self integerPreferenceForKey:@"lyricFontFamily" fallback:0];
-            if (v < 0 || v > 4) v = 0;
-            label = [NSString stringWithFormat:@"歌词字体：%@", LFFontFamilyTitles()[v]];
-        } else if ([action isEqualToString:@"pickFontWeight"]) {
-            NSInteger raw = [self integerPreferenceForKey:@"lyricFontWeight" fallback:600];
-            NSInteger idx = (NSInteger)[LFFontWeightValues() indexOfObject:@(raw)];
-            if (idx == (NSInteger)NSNotFound || idx < 0) idx = 3;
-            label = [NSString stringWithFormat:@"字体粗细：%@", LFFontWeightTitles()[idx]];
-        } else {
-            continue;
-        }
-
+        NSString *label = [self choiceTitleForSpecifier:s];
+        if (!label) continue;
         if (![label isEqualToString:[s propertyForKey:@"label"]]) {
             [s setProperty:label forKey:@"label"];
         }
-        // 无条件重画这一行：从二级选择页返回时，单元格还是之前缓存好的，
-        // 只在「文字变了」时才 reload 的话，回到这一页就还是旧标题（选了字体制但外面不跟着变）。
+        // PSButtonCell 的文字是加载 plist 时从 name 取的；只改 label 不会重新取字，
+        // 这就是「选了字体但外面那行还是旧的」的根因。两个都写一遍。
+        @try { [s setValue:label forKey:@"name"]; } @catch (__unused NSException *e) {}
         [self reloadSpecifier:s];
     }
+}
+
+/// 改完属性还不够：单元格里已经画好的那颗字不会自己变，整表重画一次，
+/// 让 willDisplayCell 把每一行的标题重新写到 label 上。
+- (void)refreshChoiceRows {
+    [self refreshChoiceLabels];
+    [self.tableView reloadData];
 }
 
 /// 崩溃现场（黑匣子）。插件在关键阶段都会往 .lfx_trace.log 追加一行，
