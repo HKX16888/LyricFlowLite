@@ -622,6 +622,9 @@ static BOOL LFHasRemoteContent(UIView *v, int depth) {
 /// —— 歌词整块看不见，比压在相机上严重得多。
 - (BOOL)isCoveringView:(UIView *)v {
     if (!LFCoversScreenRect(v, self.window)) return NO;
+    // 播放器卡片（含它的外层容器）不算遮挡物 —— MediaRemoteUI 那套类名里
+    // 很容易带 Remote，认错就会把歌词塞到播放器后面，整块看不见。
+    if (_playerCardView && (v == _playerCardView || [_playerCardView isDescendantOfView:v])) return NO;
     if (LFSelfIsBacked(v)) return YES;
     if (LFHasRemoteContent(v, 0)) return YES;
     if (_probeAwayNow) return YES;
@@ -657,6 +660,27 @@ static BOOL LFHasRemoteContent(UIView *v, int depth) {
         cur = parent;
     }
     return 0;
+}
+
+/// 紧挨在我下面的那一层如果是「远程取景框」这种全屏东西，就把它当相机。
+/// 有些系统版本不是把相机后插进来，而是早就建好、需要时显示出来 ——
+/// 那种情况下相机一直压在我们**下面**，我们反而要主动钻到它下面去，
+/// 不然一直待在最上层就永远盖着它。
+- (UIView *)remoteCoverJustBelowSelf:(UIView *)host {
+    UIWindow *win = self.window;
+    if (!host || !win) return nil;
+    NSArray<UIView *> *subs = host.subviews;
+    NSUInteger si = [subs indexOfObjectIdenticalTo:self];
+    if (si == NSNotFound || si == 0) return nil;
+    for (NSInteger i = (NSInteger)si - 1; i >= 0; i--) {
+        UIView *v = subs[(NSUInteger)i];
+        if (v.hidden || v.alpha < 0.02) continue;
+        if (!LFCoversScreenRect(v, win)) return nil;   // 最近的一层都不是全屏，就不是相机
+        if (_playerCardView && (v == _playerCardView || [_playerCardView isDescendantOfView:v])) return nil;
+        if (LFHasRemoteContent(v, 0) || _probeAwayNow) return v;
+        return nil;
+    }
+    return nil;
 }
 
 /// 同层里第一个盖住屏幕的兄弟（用来 insertSubview:belowSubview:）。
@@ -882,7 +906,13 @@ static BOOL LFClassLooksCamera(NSString *cls) {
                 }
             }
         } else {
-            [host bringSubviewToFront:self];
+            UIView *below = [self remoteCoverJustBelowSelf:host];
+            if (below) {
+                // 相机压在我们下面：钻到它下面去，让它真正盖住歌词
+                [host insertSubview:self belowSubview:below];
+            } else {
+                [host bringSubviewToFront:self];
+            }
         }
     }
 
