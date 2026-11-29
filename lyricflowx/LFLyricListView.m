@@ -15,11 +15,6 @@ static NSString *LFStyleName(NSInteger mode) {
 /// 真遇到几千行（某些 LRC 把副歌重复几百遍），铺满视图会直接把 SpringBoard 拖死。
 static const NSInteger kLFMaxRows = 500;
 
-/// 底部让出的触摸高度（点）。锁屏播放器卡片从歌词视图底部上方一点点就开始了，
-/// 那里也压着几行虚化歌词，视觉上要留（用户明确要「显示效果不变」），
-/// 但不该能被点到 —— 点封面、点进度条跳歌是很烦的事。
-static const CGFloat kLFTouchBottomInset = 34.0;
-
 #pragma mark - 弱代理
 
 /// CADisplayLink / NSTimer 都会强引用 target。直接拿 self 当 target 的话，
@@ -659,12 +654,13 @@ static const CGFloat kLFTouchBottomInset = 34.0;
     if (![LFPreferences shared].tapLineToSeek) return;
 
     // 手势挂在可滚动的歌词层上，触摸归属偶尔会越界到下面的播放器。
-    // 这里再核一次范围：凡是落在「播放器卡片 / 视图底部缓冲」里的，一律不当成点歌词。
+    // 这里再核一次范围：凡是过了「可摸下边界」的，一律不当成点歌词。
     CGPoint pt = [gr locationInView:self];
-    if (!isfinite(pt.y) || pt.y < 0 || pt.y >= self.bounds.size.height - kLFTouchBottomInset) return;
+    if (!isfinite(pt.y) || pt.y < 0 || pt.y >= self.bounds.size.height) return;
     if (self.window) {
         CGPoint winPt = [self convertPoint:pt toView:nil];
-        if (winPt.y >= self.window.bounds.size.height * 0.615) return;
+        CGFloat winH = self.window.bounds.size.height;
+        if (winH > 1 && winPt.y >= winH * [LFPreferences shared].touchBottomRatio) return;
     }
 
     LFLyricRow *row = [self rowAtPoint:pt];
@@ -844,10 +840,10 @@ static const CGFloat kLFTouchBottomInset = 34.0;
 
 /// 触摸判定分四条：
 /// 1) 必须落在歌词视图自己的可见范围里（这条最要紧，详见 rowAtPoint 的注释）；
-/// 2) 底部再让出 kLFTouchBottomInset —— 那一小段是锁屏播放器卡片的顶部圆角，
-///    上面仍会压着虚化歌词（照常显示），但不接收触摸，免得点播放器也跳歌；
-/// 3) 按屏幕坐标再设一条硬下限（播放器卡片顶部），防止歌词整体位置调低时盖住播放器；
-/// 4) 屏幕最底部一条留给系统（上滑解锁 / 手电筒相机），最顶上也留给通知中心。
+/// 2) 屏幕下边界由设置里的「歌词可摸到哪一行」滑块决定（默认屏幕高度 63%），
+///    这条线以下只显示、不接收触摸 —— 刚好卡在锁屏播放器卡片的边缘；
+/// 3) 屏幕最底部一条留给系统（上滑解锁 / 手电筒相机），最顶上也留给通知中心；
+/// 4) 还必须真的压在某一行字上，空白处照旧穿透给锁屏。
 ///
 /// 这里**不能**用「本视图高度的百分比」来划范围。旧版是 12%~76% 的视高，
 /// 一旦用户在设置里把整块歌词往下挪，可见歌词的下半截就掉到 76% 之外 ——
@@ -858,20 +854,20 @@ static const CGFloat kLFTouchBottomInset = 34.0;
     if (!self.userInteractionEnabled) return nil;
     if (!self.window) return nil;
 
-    // 必须压在歌词视图内，且不是底部那一条（播放器卡片所在）
+    // 必须压在歌词视图内
     CGFloat h = self.bounds.size.height;
     if (!isfinite(h) || h < 1) return nil;
-    if (point.y < 0 || point.y >= h - kLFTouchBottomInset) return nil;
+    if (point.y < 0 || point.y >= h) return nil;
     if (point.x < 0 || point.x >= self.bounds.size.width) return nil;
 
     // 换算到窗口坐标，才是和「屏幕」对齐的
     CGPoint winPt = [self convertPoint:point toView:nil];
     CGFloat winH = self.window.bounds.size.height;
     if (isfinite(winH) && winH > 1) {
-        // 锁屏播放器卡片大约从屏幕 61.5% 处开始（封面、歌名、进度条、按钮都在里面）。
-        // 这是一条「按屏幕」的硬下限：哪怕把歌词整体位置调到很低、视图已经盖住了播放器，
-        // 那一块也只显示、不接触摸。视觉完全不变，只是摸上去会穿透给系统的播放器。
-        if (winPt.y >= winH * 0.615) return nil;
+        // 下边界：滑块设定的比例。以下全是播放器卡片（封面、歌名、进度条、按钮），
+        // 只显示、不接触摸，手指会穿透给系统播放器。
+        CGFloat limit = [LFPreferences shared].touchBottomRatio;
+        if (winPt.y >= winH * limit) return nil;
         if (winPt.y > winH - 120) return nil;      // 底部：上滑解锁、手电筒/相机
         if (winPt.y < winH * 0.06) return nil;     // 顶部：下拉通知中心
     }

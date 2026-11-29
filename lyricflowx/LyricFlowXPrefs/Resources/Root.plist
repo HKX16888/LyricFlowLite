@@ -114,6 +114,19 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>④ 歌词能摸到多低：数值是「屏幕高度的百分之几」，超下这条线就不再接收点击，直接穿透给播放器。默认 63，大约是播放器卡片的上边缘；如果点封面、进度条还会跳歌，就往小调（比如 60）；如果觉得最下面几句歌词点不到，就往大调（比如 66）。</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>defaults</key><string>com.danny.lyricflowx</string>
+			<key>key</key><string>touchBottomPercent</string>
+			<key>default</key><real>63</real>
+			<key>min</key><real>45</real>
+			<key>max</key><real>75</real>
+			<key>showValue</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>操作：单指左右滑切换排版；上下拖动滚歌词；长按上下拖动调偏移；点某一行跳到该处</string>
 		</dict>
 		<dict>

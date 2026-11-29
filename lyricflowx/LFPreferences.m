@@ -18,6 +18,7 @@ static NSString * const kKeyFollowArtworkColor = @"followArtworkColor";
 static NSString * const kKeyFontScale          = @"lyricFontScale";
 static NSString * const kKeyVerticalOffset     = @"lyricVerticalOffset";
 static NSString * const kKeyResumeDelay        = @"resumeDelaySeconds";
+static NSString * const kKeyTouchBottom        = @"touchBottomPercent";
 static NSString * const kKeyOffsets            = @"offsets";
 
 static void _prefsChanged(CFNotificationCenterRef center, void *observer,
@@ -136,6 +137,14 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
     if (v < 0.5) v = 0.5;
     if (v > 15.0) v = 15.0;
     return (NSTimeInterval)v;
+}
+
+- (CGFloat)touchBottomRatio {
+    // 存的是整数百分比（50 ~ 75），省得滑块值标签显示成 "0.63" 被截断
+    CGFloat p = [self doubleForKey:kKeyTouchBottom defaultValue:63];
+    if (p < 45) p = 45;
+    if (p > 75) p = 75;
+    return p / 100.0;
 }
 
 #pragma mark - 偏移量持久化（按曲目）

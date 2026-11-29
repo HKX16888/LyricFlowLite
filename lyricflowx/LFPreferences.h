@@ -47,6 +47,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 手动滑动歌词后，等多少秒才恢复自动跟随（0.5 ~ 15）
 @property (nonatomic, readonly) NSTimeInterval resumeDelaySeconds;
 
+/// 歌词可触区的下边界，占屏幕高度的比例（0.45 ~ 0.75，默认 0.63）。
+/// 这条线以下只显示、不接收触摸 —— 用来刚好卡住锁屏播放器卡片的边缘，
+/// 免得点封面、进度条也跳歌。不同机型播放器高度不同，所以做成可调。
+@property (nonatomic, readonly) CGFloat touchBottomRatio;
+
 /// 歌词主字号（基准 22pt × 倍数）
 @property (nonatomic, readonly) CGFloat fontSize;
 
