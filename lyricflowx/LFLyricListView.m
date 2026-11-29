@@ -575,6 +575,101 @@ static const NSInteger kLFMaxRows = 500;
     return NO;
 }
 
+/// 这个视图是不是「铺满整屏」——锁屏相机、搜索页、通知中心都是这种。
+/// 只看窗口坐标里的实际尺寸：小胶囊、按钮、卡片都不算。
+static BOOL LFCoversScreenRect(UIView *v, UIWindow *win) {
+    if (!v || win == nil || !v.window) return NO;
+    if (v.hidden || v.alpha < 0.02) return NO;
+    CGSize screen = win.bounds.size;
+    if (screen.width < 1 || screen.height < 1) return NO;
+    CGRect r = [v convertRect:v.bounds toView:win];
+    if (!isfinite(r.size.width) || !isfinite(r.size.height)) return NO;
+    return (r.size.width >= screen.width * 0.9 && r.size.height >= screen.height * 0.85);
+}
+
+/// 这个视图自己（或它的一级子视图）有没有实底？
+/// 只看它这一层，不往上找祖先 —— 窗户肯定是不透明的，往上找永远为真。
+static BOOL LFSelfIsBacked(UIView *v) {
+    if (!v) return NO;
+    if (v.opaque) return YES;
+    CGColorRef bg = v.layer.backgroundColor;
+    if (bg && CGColorGetAlpha(bg) > 0.5) return YES;
+    if (v.backgroundColor && CGColorGetAlpha(v.backgroundColor.CGColor) > 0.5) return YES;
+    for (UIView *s in v.subviews) {
+        if (s.hidden || s.alpha < 0.05) continue;
+        if (s.opaque) return YES;
+        CGColorRef sb = s.layer.backgroundColor;
+        if (sb && CGColorGetAlpha(sb) > 0.5) return YES;
+        if (s.backgroundColor && CGColorGetAlpha(s.backgroundColor.CGColor) > 0.5) return YES;
+    }
+    return NO;
+}
+
+/// 子树里有没有跨进程远程视图 / 场景宿主（锁屏相机的取景框就是这种东西）。
+static BOOL LFHasRemoteContent(UIView *v, int depth) {
+    if (!v || depth > 3) return NO;
+    NSString *lower = [NSStringFromClass([v class]) lowercaseString];
+    if ([lower rangeOfString:@"remote"].location != NSNotFound) return YES;
+    if ([lower rangeOfString:@"hosting"].location != NSNotFound) return YES;
+    for (UIView *s in v.subviews) {
+        if (LFHasRemoteContent(s, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+/// 这一层算不算「盖住歌词的东西」：铺满全屏，而且不是那种透明容器。
+/// 必须排除透明容器，不然系统重建播放器那套视图时我们会被塞到它后面
+/// —— 歌词整块看不见，比压在相机上严重得多。
+- (BOOL)isCoveringView:(UIView *)v {
+    if (!LFCoversScreenRect(v, self.window)) return NO;
+    if (LFSelfIsBacked(v)) return YES;
+    if (LFHasRemoteContent(v, 0)) return YES;
+    if (_probeAwayNow) return YES;
+    return NO;
+}
+
+/// 我上面压着全屏层吗？
+/// 返回 0 = 没有；1 = 同一个父视图里（可以直接把自己挪到它下面）；
+///      2 = 更上层（跨分支，动不了层级，只能先藏起来）。
+/// 相机是从 cover sheet 这一层插进来的 —— 「歌词浮在取景框上」的根源就是我们
+/// 每 0.5 秒把自己抬到最上层，正好抬到它上面；1.4.1 从不抬（整个二进制里
+/// 连一次 bringSubviewToFront 都没有）。
+- (NSInteger)coverLevelAboveSelf {
+    UIWindow *win = self.window;
+    if (!win) return 0;
+
+    UIView *cur = self;
+    NSInteger depth = 0;
+    while (cur && cur.superview && depth++ < 8) {
+        UIView *parent = cur.superview;
+        NSArray<UIView *> *subs = parent.subviews;
+        NSUInteger idx = [subs indexOfObjectIdenticalTo:cur];
+        if (idx == NSNotFound) break;
+
+        for (NSUInteger i = idx + 1; i < subs.count; i++) {
+            if ([self isCoveringView:subs[i]]) {
+                return (cur == self) ? 1 : 2;
+            }
+        }
+        if ([parent isKindOfClass:[UIWindow class]]) break;
+        cur = parent;
+    }
+    return 0;
+}
+
+/// 同层里第一个盖住屏幕的兄弟（用来 insertSubview:belowSubview:）。
+- (UIView *)fullScreenBlockerAboveSelf:(UIView *)host {
+    UIWindow *win = self.window;
+    if (!host || !win) return nil;
+    NSArray<UIView *> *subs = host.subviews;
+    NSUInteger idx = [subs indexOfObjectIdenticalTo:self];
+    if (idx == NSNotFound) return nil;
+    for (NSUInteger i = idx + 1; i < subs.count; i++) {
+        if ([self isCoveringView:subs[i]]) return subs[i];
+    }
+    return nil;
+}
+
 /// 宿主里是不是叠着一个相机取景框（锁屏长按相机、控制中心里的相机快捷方式）。
 /// 相机在部分系统版本里是作为锁屏的子视图压上来的 —— 那种情况下锁屏并没有
 /// 「消失」，只是被盖住了，光看 window 判断不出来，得按画面找。
@@ -757,10 +852,36 @@ static BOOL LFClassLooksCamera(NSString *cls) {
     // 层级自检：从锁屏下拉 Spotlight 搜索再回来时，系统会把播放器那套视图重新插到我们上面。
     // 上面那层是透明的，所以歌词照样看得见，但所有触摸都被它吃掉了 ——
     // 表现正是「能显示、点不动、也滑不动」，回桌面再拉一次控制中心触发重建才恢复。
-    // 每 0.5 秒检查一次，只要不是最上层就重新抬起来；搜索界面正在屏上时不抬，免得歌词压在搜索结果上。
+    //
+    // 但「每 0.5 秒把自己抬到最上层」正是相机那个 bug 的根源：
+    // 锁屏相机是后插进 cover sheet 的一个铺满全屏的子视图，本来就在我们上面，
+    // 我们一抬就把歌词压到取景框上，而且抬一次就一直亮着。
+    // 1.4.1 里根本没有 bringSubviewToFront（整个二进制一次都没调过），
+    // 他只在注册的时候 insertSubview:atIndex: 定好位置，相机后插进来自然盖住歌词。
+    // 所以这里改成分情况：上面是铺满全屏的交互层（相机/搜索/通知中心）就不再往上抬，
+    // 反而把自己挪到它下面；只有上面是那种不吃触摸的普通容器时才抬回来。
     UIView *host = self.superview;
     if (host && host.subviews.lastObject != self && ![LFLyricListView hostShowsSearch:host]) {
-        [host bringSubviewToFront:self];
+        NSInteger cover = [self coverLevelAboveSelf];
+        if (cover == 2) {
+            // 更上层压着整块全屏界面（跨分支的相机）：动不了层级，先收起来
+            if (_wantVisible) [self hide];
+            return;
+        }
+        if (cover == 1) {
+            UIView *blocker = [self fullScreenBlockerAboveSelf:host];
+            if (blocker) {
+                // 已经在它下面了就不用再挪，免得每个心跳都插一次
+                NSArray<UIView *> *subs = host.subviews;
+                NSUInteger bi = [subs indexOfObjectIdenticalTo:blocker];
+                NSUInteger si = [subs indexOfObjectIdenticalTo:self];
+                if (bi != NSNotFound && si != NSNotFound && si > bi) {
+                    [host insertSubview:self belowSubview:blocker];
+                }
+            }
+        } else {
+            [host bringSubviewToFront:self];
+        }
     }
 
     // 行被别的代码设成透明/隐藏时，强制按当前距离重刷一遍

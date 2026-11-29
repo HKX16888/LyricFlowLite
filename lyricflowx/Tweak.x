@@ -641,7 +641,9 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
     if (y < minY) y = minY;
     if (y > maxY) y = maxY;
     self.overlay.frame = CGRectMake(0, y, W, H * 0.54);
-    [self.hostView bringSubviewToFront:self.overlay];
+    // 这里故意不再 bringSubviewToFront：锁屏相机是后插进 cover sheet 的子视图，
+    // 一抬就把歌词抬到取景框上面（1.4.1 全程没调用过这个 selector）。
+    // 加进来时 addSubview 本来就在最上层；之后层级交给 overlay 自己的心跳去判断。
 
     [self refreshNowPlaying];
 }
