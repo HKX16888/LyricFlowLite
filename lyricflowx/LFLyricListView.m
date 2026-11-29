@@ -647,9 +647,11 @@ static BOOL LFHasRemoteContent(UIView *v, int depth) {
         if (idx == NSNotFound) break;
 
         for (NSUInteger i = idx + 1; i < subs.count; i++) {
-            if ([self isCoveringView:subs[i]]) {
-                return (cur == self) ? 1 : 2;
-            }
+            if (![self isCoveringView:subs[i]]) continue;
+            if (cur == self) return 1;
+            // 跨分支的更要小心：锁屏自己那一套容器里也可能有铺满全屏的子视图，
+            // 认错就会把歌词整块藏掉。跨层只认「远程视图 / 场景宿主」这种铁证。
+            if (LFHasRemoteContent(subs[i], 0) || _probeAwayNow) return 2;
         }
         if ([parent isKindOfClass:[UIWindow class]]) break;
         cur = parent;
