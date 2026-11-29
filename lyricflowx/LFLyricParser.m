@@ -82,8 +82,80 @@ static const NSUInteger kLFMaxTextLength = 160;
     } else {
         track = [self parseLRC:s];
     }
-    return [self sanitize:track];
+    track = [self sanitize:track];
+    [self synthesizeWordTimings:track];
+    return track;
 }
+
+#pragma mark - 逐字时间轴合成
+
+/// 把一行拆成「字形簇」（emoji、组合字符不会被劈成两半）
++ (NSArray<NSString *> *)graphemesOf:(NSString *)s {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    if (!s.length) return out;
+    [s enumerateSubstringsInRange:NSMakeRange(0, s.length)
+                          options:NSStringEnumerationByComposedCharacterSequences
+                       usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) {
+        if (sub.length) [out addObject:sub];
+    }];
+    return out;
+}
+
+/// 逐字时间轴只在 YRC / QRC 这类本身就带逐字时间的源里才有。
+/// Apple Music 的 TTML（我们只取到行级 begin/end）和绝大多数第三方源给的都是一句一个
+/// 时间戳的 LRC —— 此时 `line.words` 是空的，行内判定 `words.count > 1` 永远不成立，
+/// 于是「卡拉OK 扫光」开关打开也整首没有效果。
+///
+/// 这里按行的时长均分给每个字，自己造一份词级时间轴：
+/// 扫光速度 = 这一句唱完的速度，虽然没有真正的逐字对齐，但视觉上是连续推进的，
+/// 与 1.4.1 的行为一致。
++ (void)synthesizeWordTimings:(LFLyricTrack *)track {
+    NSArray<LFLyricLine *> *lines = track.lines;
+    NSUInteger n = lines.count;
+    if (!n) return;
+
+    for (NSUInteger i = 0; i < n; i++) {
+        LFLyricLine *ly = lines[i];
+        if (ly.words.count > 1) continue;          // 源里本来就有逐字时间，原样用
+        if (!ly.text.length) continue;
+
+        NSTimeInterval dur;
+        if (i + 1 < n) {
+            dur = lines[i + 1].time - ly.time;
+        } else {
+            dur = (NSTimeInterval)ly.text.length * 0.26;   // 最后一行没有下一句，按字数估
+        }
+        if (!isfinite(dur) || dur < 0.4) dur = 0.4;
+        if (dur > 10.0) dur = 10.0;   // 长间奏别让扫光慢慢爬十几秒
+
+        NSArray<NSString *> *gs = [self graphemesOf:ly.text];
+        NSUInteger total = gs.count;
+        if (total < 2) continue;
+
+        // 超长行合并成块，避免一次造出几百个对象
+        NSUInteger chunk = (total + 79) / 80;
+        if (chunk < 1) chunk = 1;
+        NSUInteger units = (total + chunk - 1) / chunk;
+        NSTimeInterval step = dur / (NSTimeInterval)units;
+
+        NSMutableArray<LFLyricWord *> *words = [NSMutableArray arrayWithCapacity:units];
+        NSUInteger idx = 0;
+        for (NSUInteger u = 0; u < units; u++) {
+            NSMutableString *seg = [NSMutableString string];
+            for (NSUInteger k = 0; k < chunk && idx < total; k++, idx++) {
+                [seg appendString:gs[idx]];
+            }
+            if (!seg.length) break;
+            LFLyricWord *w = [LFLyricWord new];
+            w.text = seg;
+            w.time = step * (NSTimeInterval)u;
+            w.duration = step;
+            [words addObject:w];
+        }
+        if (words.count > 1) ly.words = words;
+    }
+}
+
 
 #pragma mark - LRC
 

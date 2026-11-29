@@ -56,6 +56,11 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
     BOOL _karaokeActive;
     CGFloat _karaokeProgress;
+    /// 文字实际占的宽度，以及在标签框内的左边距。
+    /// 遮罩要「只盖住字」——居中排版时标签是整行宽、文字两边有空白，
+    /// 遮罩若按框宽从左缘长起，前一大段时间里字还没被碰到，看起来就是扫光延迟、对不上节奏。
+    CGFloat _sweepTextW;
+    CGFloat _sweepTextX;
     BOOL _collapsed;
 }
 
@@ -189,6 +194,23 @@ static id LFMakeBlurFilter(CGFloat radius) {
 
     _baseLabel.frame = CGRectMake(_inset, _vpad, _textWidth, _mainHeight);
     _sweepLabel.frame = _baseLabel.frame;
+
+    // 量一下这行字真正占多宽，扫光遮罩按这个宽度铺，不按标签框宽。
+    CGSize textSize = [_baseLabel.attributedText
+                       boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                    options:NSStringDrawingUsesLineFragmentOrigin
+                                    context:nil].size;
+    CGFloat tw = ceil(textSize.width);
+    if (!isfinite(tw) || tw <= 0) tw = _textWidth;
+    if (tw > _textWidth) tw = _textWidth;    // 太长会被 minimumScaleFactor 缩，按整行算
+    CGFloat tx = 0;
+    if (align == NSTextAlignmentCenter) {
+        tx = (_textWidth - tw) / 2.0;
+    } else if (align == NSTextAlignmentRight) {
+        tx = _textWidth - tw;
+    }
+    _sweepTextW = tw;
+    _sweepTextX = MAX(0.0, tx);
     _translationLabel.frame = CGRectMake(_inset, _vpad + _mainHeight + 4, _textWidth, _transHeight);
     _translationLabel.font = _transFont;
     _translationLabel.text = _transText;
@@ -422,10 +444,21 @@ static id LFMakeBlurFilter(CGFloat radius) {
         return;
     }
     CGFloat progress = _karaokeActive ? _karaokeProgress : 1.0;
+    if (!isfinite(progress)) progress = 0;
+    progress = MIN(MAX(progress, 0.0), 1.0);
+
     CGRect b = _sweepLabel.bounds;
+    if (b.size.width < 1 || b.size.height < 1) {
+        _sweepMask.frame = CGRectZero;
+        return;
+    }
+    CGFloat tw = _sweepTextW > 1 ? _sweepTextW : b.size.width;
+    if (tw > b.size.width) tw = b.size.width;
+    CGFloat tx = MIN(MAX(_sweepTextX, 0.0), MAX(0.0, b.size.width - tw));
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _sweepMask.frame = CGRectMake(0, 0, b.size.width * progress, b.size.height);
+    _sweepMask.frame = CGRectMake(tx, 0, tw * progress, b.size.height);
     [CATransaction commit];
 }
 
