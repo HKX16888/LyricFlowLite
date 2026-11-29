@@ -140,6 +140,19 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>⑥ 歌词行距：正数=行与行之间更松，负数=更紧。默认 0；觉得挤在一起就往右，觉得一屏放的太少就往左（-10 ~ 20）。</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>defaults</key><string>com.danny.lyricflowx</string>
+			<key>key</key><string>lyricLineSpacing</string>
+			<key>default</key><real>0</real>
+			<key>min</key><real>-10</real>
+			<key>max</key><real>20</real>
+			<key>showValue</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>操作：单指左右滑切换排版；上下拖动滚歌词；长按上下拖动调偏移；点某一行跳到该处</string>
 		</dict>
 		<dict>

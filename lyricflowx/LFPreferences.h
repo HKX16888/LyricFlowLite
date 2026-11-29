@@ -56,6 +56,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 用来做「半透明歌词」，让锁屏壁纸透出来。
 @property (nonatomic, readonly) CGFloat lyricOpacity;
 
+/// 行间额外空隙（pt，-10 ~ 20，默认 0，正=更松）。
+/// 加在每行原有的上下留白上，摊到相邻两行之间，等于「行距」。
+@property (nonatomic, readonly) CGFloat lyricLineSpacing;
+
 /// 歌词主字号（基准 22pt × 倍数）
 @property (nonatomic, readonly) CGFloat fontSize;
 

@@ -20,6 +20,7 @@ static NSString * const kKeyVerticalOffset     = @"lyricVerticalOffset";
 static NSString * const kKeyResumeDelay        = @"resumeDelaySeconds";
 static NSString * const kKeyTouchBottom        = @"touchBottomPercent";
 static NSString * const kKeyOpacity            = @"lyricOpacityPercent";
+static NSString * const kKeyLineSpacing        = @"lyricLineSpacing";
 static NSString * const kKeyOffsets            = @"offsets";
 
 static void _prefsChanged(CFNotificationCenterRef center, void *observer,
@@ -146,6 +147,13 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
     if (p < 20) p = 20;
     if (p > 100) p = 100;
     return p / 100.0;
+}
+
+- (CGFloat)lyricLineSpacing {
+    CGFloat v = [self doubleForKey:kKeyLineSpacing defaultValue:0];
+    if (v < -10) v = -10;
+    if (v > 20) v = 20;
+    return v;
 }
 
 - (CGFloat)touchBottomRatio {

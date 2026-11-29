@@ -147,7 +147,10 @@ static id LFMakeBlurFilter(CGFloat radius) {
                   palette:(LFPalette *)palette {
     _appliedMode = mode;
     _inset = [self horizontalInsetForMode:mode];
-    _vpad  = [self verticalPaddingForMode:mode];
+    // 行高 = vpad*2 + 字高，所以相邻两行之间的空隙正是 vpad*2。
+    // 用户调「行距」时把增量摊成上下各一半，加出来的就是两行之间那点空隙。
+    CGFloat baseVpad = [self verticalPaddingForMode:mode];
+    _vpad = MAX(2.0, baseVpad + prefs.lyricLineSpacing * 0.5);
     _textWidth = MAX(80.0, width - _inset * 2);
 
     CGFloat fs = LFRound([self baseFontSizeForMode:mode] * prefs.lyricFontScale);
