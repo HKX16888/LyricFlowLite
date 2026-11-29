@@ -2,6 +2,49 @@
 #import "LFLyricRow.h"
 #import "LFPreferences.h"
 
+#if __has_include(<libproc.h>)
+#include <libproc.h>
+#endif
+
+/// 相机 App 是不是正在跑。锁屏长按相机打开的是独立的 Camera 进程，
+/// 所以「进程在跑」是很硬的证据。它只用来给遮挡判断做二次确认，
+/// 绝不单独触发隐藏 —— 相机退到后台但进程还没回收时不会误伤歌词。
+static BOOL LFCameraAppIsRunning(void) {
+#if __has_include(<libproc.h>)
+    int cap = proc_listallpids(NULL, 0);
+    if (cap <= 0) return NO;
+    cap += 32;
+    pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
+    if (!pids) return NO;
+    int n = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+    BOOL found = NO;
+    for (int i = 0; i < n && !found; i++) {
+        char name[64] = {0};
+        if (proc_name(pids[i], name, sizeof(name)) <= 0) continue;
+        if (strcmp(name, "Camera") == 0) found = YES;
+    }
+    free(pids);
+    return found;
+#else
+    return NO;
+#endif
+}
+
+/// 这一层（或它的祖先，走到 stopAt 为止）有没有实打实的底色？
+/// 用来把「相机那种真的挡住画面的层」和「锁屏上常驻的透明容器」分开。
+static BOOL LFHasOpaqueBacking(UIView *view, UIView *stopAt) {
+    UIView *cur = view;
+    NSInteger guard = 0;
+    while (cur && cur != stopAt && guard++ < 40) {
+        if (cur.opaque) return YES;
+        if (cur.backgroundColor && CGColorGetAlpha(cur.backgroundColor.CGColor) > 0.5) return YES;
+        CGColorRef bg = cur.layer.backgroundColor;
+        if (bg && CGColorGetAlpha(bg) > 0.5) return YES;
+        cur = cur.superview;
+    }
+    return NO;
+}
+
 static NSString *LFStyleName(NSInteger mode) {
     switch (mode) {
         case 1:  return @"居中景深模糊";
@@ -82,6 +125,8 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic) BOOL everSawPlayerCard;
 /// 连续多少次量不到卡片（0.5s 一次）。
 @property (nonatomic) NSInteger cardMissTicks;
+/// 上一次量到的播放器卡片（weak）。判断「内容有没有被别的东西盖住」要用它当锚点。
+@property (nonatomic, weak) UIView *playerCardView;
 @property (nonatomic) BOOL resumeScheduled;
 @property (nonatomic, strong) NSTimer *resumeTimer;
 
@@ -326,7 +371,7 @@ static const NSInteger kLFMaxRows = 500;
     // 中间会闪一下歌词浮在相机上。
     if (_everSawPlayerCard) {
         [self refreshPlayerTopY];
-        if (!_playerCardVisible) return;
+        if (!_playerCardVisible || [self lockScreenContentOccluded]) return;
     }
     _wantVisible = YES;
     if (self.hidden) self.hidden = NO;
@@ -464,7 +509,7 @@ static BOOL LFClassLooksCamera(NSString *cls) {
         _cardMissTicks = 0;
     }
 
-    if ([self hostShowsCamera] || _cardMissTicks >= 2) {
+    if ([self hostShowsCamera] || _cardMissTicks >= 2 || [self lockScreenContentOccluded]) {
         if (_wantVisible) [self hide];
         return;
     }
@@ -1014,6 +1059,7 @@ static BOOL LFEffectivelyVisible(UIView *view) {
     }
 
     CGFloat best = 0;
+    UIView *bestView = nil;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:host];
     NSInteger guard = 0;
     while (stack.count && guard++ < 300) {
@@ -1036,11 +1082,70 @@ static BOOL LFEffectivelyVisible(UIView *view) {
         if (r.size.width < winW * 0.45) continue;
         if (r.origin.y < winH * 0.35) continue;
 
-        if (best <= 0 || r.origin.y < best) best = r.origin.y;   // 取最靠上的那个顶边
+        if (best <= 0 || r.origin.y < best) {   // 取最靠上的那个顶边
+            best = r.origin.y;
+            bestView = v;
+        }
     }
     _playerTopY = best;
     _playerCardVisible = (best > 0);
+    if (bestView) _playerCardView = bestView;
     if (_playerCardVisible) _everSawPlayerCard = YES;
+}
+
+/// 卡片所在的「分支」——它是 host 的哪个直接子视图里的东西。
+/// 相机 / 别的全屏界面是从 host 这一层插进来的，所以只要看「分支和歌词之间夹了什么」，
+/// 以及「卡片中心点上到底是谁」，就能判断锁屏内容有没有被盖住，不用去猜相机的类名。
+- (UIView *)hostBranchContainingView:(UIView *)view host:(UIView *)host {
+    UIView *cur = view;
+    NSInteger guard = 0;
+    while (cur && guard++ < 40) {
+        if (cur.superview == host) return cur;
+        cur = cur.superview;
+    }
+    return nil;
+}
+
+/// 锁屏内容被别的东西盖住了吗？
+/// 这就是「相机打开后歌词还浮着」的真正判据：
+/// 相机那层是从锁屏根视图插进来的，压在时钟/播放器之上、我们的歌词之下
+/// （歌词每 0.5 秒往最上层抬一次）。所以：
+///   ① 分支与歌词之间夹着一个铺满屏幕的视图 → 被盖住；
+///   ② 卡片中心点做 hitTest，命中的东西不在这条分支里 → 被盖住。
+- (BOOL)lockScreenContentOccluded {
+    UIView *host = self.superview;
+    UIWindow *win = self.window;
+    UIView *card = _playerCardView;
+    if (!host || !win || !card || card.window != win) return NO;
+
+    UIView *branch = [self hostBranchContainingView:card host:host];
+    if (!branch) return NO;
+
+    // 判据只有一条：卡片中心点上，最上层命中的视图还属不属于卡片所在的那条分支
+    // （host 的哪个直接子视图里）。相机 / 别的全屏界面都是从 host 这一层插进来的，
+    // 盖在时钟和播放器上面，所以这个点上命中的就是它们，不属于这条分支 → 判定被盖住。
+    //
+    // 本来还想看「分支与歌词之间夹了哪些铺满屏幕的层」，但锁屏上常驻着几个
+    // 全屏但透明的容器（通知中心、控件容器），那条判据会把它们误判成遮挡物，
+    // 表现是歌词整块不显示 —— 宁可少一条，也不能误杀。
+    CGPoint c = [card convertPoint:CGPointMake(CGRectGetMidX(card.bounds),
+                                               CGRectGetMidY(card.bounds))
+                            toView:host];
+    UIView *top = [host hitTest:c withEvent:nil];
+    // 命中的是我们自己（歌词的触摸区正好铺到那儿）就说明不了任何问题，这条判据放弃
+    if (top && top != self && ![top isDescendantOfView:self]) {
+        BOOL insideBranch = (top == branch ||
+                             [top isDescendantOfView:branch] ||
+                             [branch isDescendantOfView:top]);
+        if (!insideBranch) {
+            // 命中了分支以外的东西，还要再确认它到底挡住了画面没有，
+            // 免得把锁屏上常驻的透明容器（通知中心、控件容器）当成遮挡物 ——
+            // 那会把歌词永久藏掉，比现在这个毛病严重得多。
+            // 两条确认：① Camera 进程在跑；② 命中的这层自己有实底（本地相机视图有）。
+            if (LFCameraAppIsRunning() || LFHasOpaqueBacking(top, host)) return YES;
+        }
+    }
+    return NO;
 }
 
 /// 当前生效的可触下边界（屏幕高度比例）。滑块值与自动量到的位置取更靠上的那个，
