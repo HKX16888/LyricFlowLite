@@ -61,6 +61,13 @@ static NSUserDefaults *LFDefaults(void) {
     [self refreshChoiceLabels];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // 从二级选择页返回时，viewWillAppear 里刚设的 label 有时候还没落到单元格上，
+    // 表格也没完全就绪。这里再刷一次，保证外面那行标题一定是新值。
+    [self refreshChoiceLabels];
+}
+
 /// 兜底：不依赖 PL 的按钮派发，直接在「这一行被选中」时处理。
 /// 之前这三行点了没任何反应，就是因为 action 派发没走到我们的方法；
 /// 选中回调则是 PSListController 一定会调到的。
