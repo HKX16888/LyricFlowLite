@@ -1,33 +1,44 @@
 #import "LFLyricListView.h"
 #import "LFLyricRow.h"
 #import "LFPreferences.h"
-
-#if __has_include(<libproc.h>)
-#include <libproc.h>
-#endif
+#import <dlfcn.h>
 
 /// 相机 App 是不是正在跑。锁屏长按相机打开的是独立的 Camera 进程，
 /// 所以「进程在跑」是很硬的证据。它只用来给遮挡判断做二次确认，
 /// 绝不单独触发隐藏 —— 相机退到后台但进程还没回收时不会误伤歌词。
+///
+/// 这里用 dlsym 取 libproc 的两个函数，不在链接期依赖它们：
+/// 一方面 Theos 的 iOS SDK 里没有 libproc.h（写 <libproc.h> 会整段被编译掉，
+/// 3.6.9 就是这么失效的），另一方面万一某个系统版本没导出这两个符号，
+/// 拿不到就返回 NO，绝不能让 dylib 加载失败。
 static BOOL LFCameraAppIsRunning(void) {
-#if __has_include(<libproc.h>)
-    int cap = proc_listallpids(NULL, 0);
+    typedef int (*LFListFn)(void *, int);
+    typedef int (*LFNameFn)(int, void *, unsigned int);
+    static LFListFn listFn = NULL;
+    static LFNameFn nameFn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/usr/lib/libproc.dylib", RTLD_LAZY);
+        if (!h) h = RTLD_DEFAULT;
+        listFn = (LFListFn)dlsym(h, "proc_listallpids");
+        nameFn = (LFNameFn)dlsym(h, "proc_name");
+    });
+    if (!listFn || !nameFn) return NO;
+
+    int cap = listFn(NULL, 0);
     if (cap <= 0) return NO;
     cap += 32;
     pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
     if (!pids) return NO;
-    int n = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+    int n = listFn(pids, cap * (int)sizeof(pid_t));
     BOOL found = NO;
     for (int i = 0; i < n && !found; i++) {
         char name[64] = {0};
-        if (proc_name(pids[i], name, sizeof(name)) <= 0) continue;
+        if (nameFn(pids[i], name, sizeof(name)) <= 0) continue;
         if (strcmp(name, "Camera") == 0) found = YES;
     }
     free(pids);
     return found;
-#else
-    return NO;
-#endif
 }
 
 /// 这一层（或它的祖先，走到 stopAt 为止）有没有实打实的底色？
@@ -1132,8 +1143,13 @@ static BOOL LFEffectivelyVisible(UIView *view) {
                                                CGRectGetMidY(card.bounds))
                             toView:host];
     UIView *top = [host hitTest:c withEvent:nil];
+    if (!top) {
+        // 卡片中心点上一个能接触摸的东西都没有 —— 正常情况下那儿总有卡片自己的控件。
+        // 这种反常只在能确认 Camera 在跑时才算遮挡，别拿它当常规依据。
+        return LFCameraAppIsRunning();
+    }
     // 命中的是我们自己（歌词的触摸区正好铺到那儿）就说明不了任何问题，这条判据放弃
-    if (top && top != self && ![top isDescendantOfView:self]) {
+    if (top != self && ![top isDescendantOfView:self]) {
         BOOL insideBranch = (top == branch ||
                              [top isDescendantOfView:branch] ||
                              [branch isDescendantOfView:top]);
