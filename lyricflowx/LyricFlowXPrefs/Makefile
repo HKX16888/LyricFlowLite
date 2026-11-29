@@ -8,7 +8,7 @@ include $(THEOS)/makefiles/common.mk
 # 点进「LyricFlowX 锁屏歌词」会加载不到面板（或悄悄加载到旧 LyricFlowLite 的面板）。
 BUNDLE_NAME = LyricFlowXPrefs
 
-LyricFlowXPrefs_FILES = LFPRootListController.m
+LyricFlowXPrefs_FILES = LFPRootListController.m LFPChoiceListView.m
 LyricFlowXPrefs_INSTALL_PATH = /Library/PreferenceBundles
 LyricFlowXPrefs_FRAMEWORKS = UIKit
 LyricFlowXPrefs_PRIVATE_FRAMEWORKS = Preferences

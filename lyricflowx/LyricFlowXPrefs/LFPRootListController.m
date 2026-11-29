@@ -1,6 +1,7 @@
 #import <Preferences/PSListController.h>
 #import <Preferences/PSSpecifier.h>
 #import <notify.h>
+#import "LFPChoiceListView.h"
 
 static NSString * const kLFDomain = @"com.danny.lyricflowx";
 
@@ -140,33 +141,21 @@ static NSUserDefaults *LFDefaults(void) {
                          titles:(NSArray<NSString *> *)titles
                    currentIndex:(NSInteger)currentIndex
                        onSelect:(void (^)(NSInteger index))onSelect {
-    // action 万一被连发两次（PL + didSelectRow 都触发），别再叠一层选择框
-    if (self.presentedViewController) return;
-    if (!self.view.window) return;
+    // 3.6.3 之前这里是 UIAlertController(actionSheet)：在设置进程里一点就闪退。
+    // 现在改成在导航栈里压一个原生列表页 —— 不弹 modal、不碰 popover，
+    // 点行就是普通的 tableView 回调，选完自动返回上一层。
+    UINavigationController *nav = self.navigationController;
+    if (!nav) return;
+    // action 万一被连发两次（PL + didSelectRow 都触发），别叠两层
+    if (nav.topViewController != self) return;
 
-    NSIndexPath *sel = self.tableView.indexPathForSelectedRow;
-    if (sel) [self.tableView deselectRowAtIndexPath:sel animated:YES];
-
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
-                                                              message:nil
-                                                       preferredStyle:UIAlertControllerStyleActionSheet];
-    [titles enumerateObjectsUsingBlock:^(NSString *t, NSUInteger i, BOOL *stop) {
-        NSString *label = (i == (NSUInteger)currentIndex) ? [@"✓  " stringByAppendingString:t] : t;
-        [ac addAction:[UIAlertAction actionWithTitle:label
-                                               style:UIAlertActionStyleDefault
-                                             handler:^(UIAlertAction *a) {
-            onSelect((NSInteger)i);
-        }]];
+    LFPChoiceListController *list = [[LFPChoiceListController alloc] initWithTitle:title
+                                                                           titles:titles
+                                                                     currentIndex:currentIndex
+                                                                           onPick:^(NSInteger index) {
+        if (onSelect) onSelect(index);
     }];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-
-    // iPad / 横屏时 actionSheet 是 popover，必须给锚点，否则直接抛异常
-    ac.popoverPresentationController.sourceView = self.view;
-    ac.popoverPresentationController.sourceRect =
-        CGRectMake(self.view.bounds.size.width / 2.0, self.view.bounds.size.height / 2.0, 1, 1);
-    ac.popoverPresentationController.permittedArrowDirections = 0;
-
-    [self presentViewController:ac animated:YES completion:nil];
+    [nav pushViewController:list animated:YES];
 }
 
 - (NSInteger)integerPreferenceForKey:(NSString *)key fallback:(NSInteger)fallback {
@@ -240,15 +229,16 @@ static NSUserDefaults *LFDefaults(void) {
         msg = [tail componentsJoinedByString:@"\n"];
     }
 
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"上次崩溃现场"
-                                                              message:msg
-                                                       preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleDefault handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"清空记录" style:UIAlertActionStyleDestructive
-                                        handler:^(UIAlertAction *act) {
+    // 同样不用 alert：长文本塞进 alert 会被截断，压一页纯文本页更好读，也避开闪退路径
+    UINavigationController *nav = self.navigationController;
+    if (!nav) return;
+    LFPInfoController *info = [[LFPInfoController alloc] initWithTitle:@"上次崩溃现场"
+                                                                 text:msg
+                                                           clearTitle:@"清空记录"
+                                                              onClear:^{
         [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
-    }]];
-    [self presentViewController:a animated:YES completion:nil];
+    }];
+    [nav pushViewController:info animated:YES];
 }
 
 @end
