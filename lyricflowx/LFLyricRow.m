@@ -154,9 +154,11 @@ static id LFMakeBlurFilter(CGFloat radius) {
     _textWidth = MAX(80.0, width - _inset * 2);
 
     CGFloat fs = LFRound([self baseFontSizeForMode:mode] * prefs.lyricFontScale);
-    _mainFont = [UIFont systemFontOfSize:fs weight:UIFontWeightSemibold];
-    _transFont = [UIFont systemFontOfSize:[self translationFontSizeForMode:mode prefs:prefs]
-                                   weight:UIFontWeightRegular];
+    // 字体族与字重都来自设置。翻译行比正文细一档：正文 600（半粗）时翻译是 400（常规），
+    // 正文调到 300 时翻译就停在 300 —— 再往下减会变纤细到发虚。
+    _mainFont = [LFPreferences lyricFontOfSize:fs weight:prefs.lyricFontWeight];
+    _transFont = [LFPreferences lyricFontOfSize:[self translationFontSizeForMode:mode prefs:prefs]
+                                        weight:MAX(300.0, (CGFloat)prefs.lyricFontWeight - 200.0)];
 
     NSTextAlignment align = [self alignmentForMode:mode];
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];

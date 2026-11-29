@@ -21,6 +21,8 @@ static NSString * const kKeyResumeDelay        = @"resumeDelaySeconds";
 static NSString * const kKeyTouchBottom        = @"touchBottomPercent";
 static NSString * const kKeyOpacity            = @"lyricOpacityPercent";
 static NSString * const kKeyLineSpacing        = @"lyricLineSpacing";
+static NSString * const kKeyFontFamily         = @"lyricFontFamily";
+static NSString * const kKeyFontWeight         = @"lyricFontWeight";
 static NSString * const kKeyOffsets            = @"offsets";
 
 static void _prefsChanged(CFNotificationCenterRef center, void *observer,
@@ -162,6 +164,103 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
     if (p < 45) p = 45;
     if (p > 75) p = 75;
     return p / 100.0;
+}
+
+#pragma mark - 字体
+
+/// 每个字体族按「细 → 粗」排好的候选 PostScript 名。
+/// 同一家族在不同 iOS 版本里的名字不完全一样（SongtiSC-Regular / STSongti-SC-Regular），
+/// 所以每一档给几个候选，逐个试，谁存在用谁。
+static NSArray<NSArray<NSString *> *> *LFFontLadderForFamily(NSInteger family) {
+    switch (family) {
+        case 1: return @[ @[@"PingFangSC-Light"],
+                          @[@"PingFangSC-Regular", @"PingFang SC"],
+                          @[@"PingFangSC-Medium"],
+                          @[@"PingFangSC-Semibold"] ];
+        case 2: return @[ @[@"SongtiSC-Light", @"STSongti-SC-Light"],
+                          @[@"SongtiSC-Regular", @"STSongti-SC-Regular", @"Songti SC"],
+                          @[@"SongtiSC-Bold", @"STSongti-SC-Bold"],
+                          @[@"SongtiSC-Black", @"STSongti-SC-Black"] ];
+        case 3: return @[ @[@"STKaitiSC-Regular", @"KaitiSC-Regular", @"Kaiti SC"],
+                          @[@"STKaitiSC-Regular", @"KaitiSC-Regular", @"Kaiti SC"],
+                          @[@"STKaitiSC-Bold", @"KaitiSC-Bold"],
+                          @[@"STKaitiSC-Black", @"KaitiSC-Black"] ];
+        case 4: return @[ @[@"YuantiSC-Light"],
+                          @[@"YuantiSC-Regular", @"Yuanti SC"],
+                          @[@"YuantiSC-Bold"],
+                          @[@"YuantiSC-Bold"] ];
+        default: return nil;   // 0 = 系统字体，走 systemFontOfSize:weight:
+    }
+}
+
+/// UIFontWeight（100~900）映射到上面四档阶梯的序号
+static NSInteger LFFontLadderIndex(CGFloat weight) {
+    if (weight <= 350) return 0;
+    if (weight <= 450) return 1;
+    if (weight <= 550) return 2;
+    return 3;
+}
+
+/// 100~900 的数字换成 UIFontWeight 常量。
+/// 注意：UIFontWeightSemibold 是 0.3，不是 600 —— 直接把 600 传进
+/// systemFontOfSize:weight: 会被当成超粗（被 clamp 到 1.0），所以必须走这张表。
+static UIFontWeight LFSystemWeightForNumber(CGFloat n) {
+    if (n <= 350) return UIFontWeightLight;
+    if (n <= 450) return UIFontWeightRegular;
+    if (n <= 550) return UIFontWeightMedium;
+    if (n <= 650) return UIFontWeightSemibold;
+    return UIFontWeightBold;
+}
+
+static UIFont *LFFirstAvailableFont(NSArray<NSString *> *names, CGFloat size) {
+    for (NSString *name in names) {
+        if (![name isKindOfClass:[NSString class]] || !name.length) continue;
+        UIFont *f = [UIFont fontWithName:name size:size];
+        if (f) return f;
+    }
+    return nil;
+}
+
++ (UIFont *)lyricFontOfSize:(CGFloat)size weight:(CGFloat)weight {
+    if (!isfinite(size) || size < 4) size = 22.0;
+    if (!isfinite(weight) || weight < 100) weight = 600;   // 600 = UIFontWeightSemibold
+    if (weight > 900) weight = 900;
+
+    UIFontWeight sysWeight = LFSystemWeightForNumber(weight);
+
+    LFPreferences *prefs = [LFPreferences shared];
+    NSArray<NSArray<NSString *> *> *ladder = LFFontLadderForFamily(prefs.lyricFontFamily);
+    if (!ladder.count) return [UIFont systemFontOfSize:size weight:sysWeight];
+
+    NSInteger want = LFFontLadderIndex(weight);
+    if (want >= (NSInteger)ladder.count) want = (NSInteger)ladder.count - 1;
+
+    // 先按想要的那一档找；没有就一档一档往细找（宁可细一点，也不要突然变很粗），
+    // 全部落空再往粗的方向补齐，最后实在没有才退回系统字体。
+    for (NSInteger idx = want; idx >= 0; idx--) {
+        UIFont *f = LFFirstAvailableFont(ladder[idx], size);
+        if (f) return f;
+    }
+    for (NSInteger idx = want + 1; idx < (NSInteger)ladder.count; idx++) {
+        UIFont *f = LFFirstAvailableFont(ladder[idx], size);
+        if (f) return f;
+    }
+    return [UIFont systemFontOfSize:size weight:sysWeight];
+}
+
+- (NSInteger)lyricFontFamily {
+    CGFloat v = [self doubleForKey:kKeyFontFamily defaultValue:0];
+    NSInteger f = (NSInteger)v;
+    if (f < 0 || f > 4) f = 0;
+    return f;
+}
+
+- (NSInteger)lyricFontWeight {
+    CGFloat v = [self doubleForKey:kKeyFontWeight defaultValue:600];
+    NSInteger w = (NSInteger)v;
+    if (w < 300) w = 300;
+    if (w > 700) w = 700;
+    return w;
 }
 
 #pragma mark - 偏移量持久化（按曲目）

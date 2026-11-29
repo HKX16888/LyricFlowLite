@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -59,6 +60,21 @@ NS_ASSUME_NONNULL_BEGIN
 /// 行间额外空隙（pt，-10 ~ 20，默认 0，正=更松）。
 /// 加在每行原有的上下留白上，摊到相邻两行之间，等于「行距」。
 @property (nonatomic, readonly) CGFloat lyricLineSpacing;
+
+/// 歌词字体族：0 = 系统（SF Pro）/ 1 = 苹方 / 2 = 宋体 / 3 = 楷体 / 4 = 圆体。
+/// 存整数而不是字体名，是为了避开 PSSliderCell 那种「值类型对不上就不生效」的坑；
+/// 名称映射集中在下面的 lyricFontOfSize:weight: 里，系统里没有的字体自动逐级降级。
+@property (nonatomic, readonly) NSInteger lyricFontFamily;
+
+/// 歌词字重：300 细 / 400 常规 / 500 中等 / 600 半粗 / 700 粗（默认 600）。
+/// 只有「系统」字体支持任意字重；中文字体各家族的档位有限，
+/// 取不到时会向细的一侧找最近的档，再不行才退回系统字体。
+@property (nonatomic, readonly) NSInteger lyricFontWeight;
+
+/// 按当前字体设置创建歌词字体。
+/// 主歌词传 prefs.lyricFontWeight，翻译行传比它细一档的值（调用方自己算）。
+/// 任何一步取不到都会退回系统字体，绝不会返回 nil。
++ (UIFont *)lyricFontOfSize:(CGFloat)size weight:(CGFloat)weight;
 
 /// 歌词主字号（基准 22pt × 倍数）
 @property (nonatomic, readonly) CGFloat fontSize;
