@@ -104,76 +104,7 @@ static void LFMRFetch(dispatch_queue_t q, void (^block)(CFDictionaryRef)) {
     if (gMRGetNowPlayingInfo) gMRGetNowPlayingInfo(q, block);
 }
 
-// ---------- 启动看门狗（心跳式） ----------
-// 旧设计有个致命缺陷：它在「锁屏出现」或「启动 20 秒」时就把标记删了，于是**运行中**的崩溃
-// 它完全看不见 —— 而「某首歌播一会儿把 SpringBoard 弄死」正是运行中崩溃。所以旧看门狗
-// 对这类问题形同虚设，表现就是无限注销。
-//
-// 现在改成心跳：标记文件一直存在，运行中每 20 秒刷新一次 mtime（表示「我还活着」）。
-// 启动时若发现标记的 mtime 距现在不到 90 秒，说明上一次是「心跳还在跳的时候突然没了」
-// = 崩溃（正常关机/重启会远超 90 秒）。连续两次就自我停用，保证你一定能进桌面。
-static NSString * const kLFAlive     = @"/var/mobile/Library/Preferences/.lfx_alive";
-static NSString * const kLFDisabled  = @"/var/mobile/Library/Preferences/.lfx_disabled";
-
-static const NSInteger kLFCrashLimit = 2;      // 连续两次运行期崩溃 → 自我停用
-static const NSTimeInterval kLFCrashWindow = 90.0;   // 心跳间隔 20s，90s 内算「刚崩过」
-
-static NSInteger LFReadAliveCount(void) {
-    NSString *s = [NSString stringWithContentsOfFile:kLFAlive
-                                            encoding:NSUTF8StringEncoding
-                                               error:NULL];
-    return s.length ? s.integerValue : 0;
-}
-
-/// 返回 YES 表示本次不该加载（已判定会崩）
-static BOOL LFWatchdogCheckAndArm(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if ([fm fileExistsAtPath:kLFDisabled]) return YES;
-
-    NSInteger fails = LFReadAliveCount();
-    NSDictionary *attrs = [fm attributesOfItemAtPath:kLFAlive error:NULL];
-    NSDate *mt = attrs[NSFileModificationDate];
-    NSTimeInterval age = mt ? -[mt timeIntervalSinceNow] : 1e9;
-    BOOL recentCrash = (age >= 0 && age < kLFCrashWindow);
-
-    // 标记很旧 → 上次是正常关机/长时间没开机，不是崩溃，计数归零
-    if (!recentCrash) fails = 0;
-
-    if (fails >= kLFCrashLimit) {
-        [@"1" writeToFile:kLFDisabled atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-        NSLog(@"[LyricFlowX] 运行期连续崩溃 %ld 次，已自我停用", (long)fails);
-        return YES;
-    }
-
-    NSString *n = [NSString stringWithFormat:@"%ld", (long)(fails + 1)];
-    [n writeToFile:kLFAlive atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    return NO;
-}
-
-/// 心跳：保持计数不变，只把 mtime 刷新成「现在」。每 20 秒一次。
-static void LFWatchdogHeartbeat(void) {
-    static NSTimeInterval last = 0;
-    NSTimeInterval now = CACurrentMediaTime();
-    if (last > 0 && now - last < 20.0) return;
-    last = now;
-
-    if ([[NSFileManager defaultManager] fileExistsAtPath:kLFDisabled]) return;
-    NSInteger fails = LFReadAliveCount();
-    NSString *n = [NSString stringWithFormat:@"%ld", (long)fails];
-    [n writeToFile:kLFAlive atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-}
-
-// ---------- 单曲隔离 ----------
-// 「某一首歌固定触发无限注销」的机制是这样的：切歌 → 取歌词 → 铺几百行 → 那一份数据把
-// SpringBoard 拖死 → 注销 → 重启后音乐还在放同一首歌 → 又走一遍 → 再死。看门狗只能在整个
-// 插件崩两次之后把它全关掉，等于为了这一首歌牺牲所有歌。
-//
-// 这里改成按曲目隔离：开始为某首歌取歌词时，先落一个「正在处理这首歌」的标记；
-// 这首歌安稳活过 60 秒才把标记删掉。启动时若标记还在，说明上次就是被它带崩的 → 拉黑，
-// 以后遇到这首歌直接跳过歌词，其余歌曲完全不受影响。用户不必知道是哪一首歌。
-static NSString * const kLFInflight  = @"/var/mobile/Library/Preferences/.lfx_inflight";
-static NSString * const kLFBlacklist = @"/var/mobile/Library/Preferences/.lfx_blacklist.plist";
-
+// ---------- 曲名归一化 ----------
 /// 曲名归一化：去掉零宽字符、全角空格、换行，压掉连续空格，限长。
 /// 目的不只是「好看」—— MediaRemote 有时候报上来的标题带不可见字符，
 /// 用它做 equal 比较会反复判定成「切歌了」，于是反复 clear + 重新取词 + 重建几百行，
@@ -214,71 +145,12 @@ static NSString *LFNormalizeTrackName(NSString *s) {
     return t;
 }
 
-/// 黑名单键：歌手 + 曲名（都归一化过）。繁体原样保留 —— 繁简转换只用在搜索上。
-static NSString *LFInflightKey(NSString *title, NSString *artist) {
+/// 曲目键：歌手 + 曲名（都归一化过）。只用于每曲偏移的存取与日志，不参与任何崩溃判断。
+static NSString *LFTrackKey(NSString *title, NSString *artist) {
     NSString *t = LFNormalizeTrackName(title);
     if (!t.length) return @"";
     NSString *a = LFNormalizeTrackName(artist);
     return [NSString stringWithFormat:@"%@ - %@", a.length ? a : @"未知歌手", t];
-}
-
-static NSMutableArray<NSString *> *LFLoadBlacklist(void) {
-    NSArray *a = [NSArray arrayWithContentsOfFile:kLFBlacklist];
-    return [a isKindOfClass:[NSArray class]] ? [a mutableCopy] : [NSMutableArray array];
-}
-
-static BOOL LFIsBlacklisted(NSString *key) {
-    if (!key.length) return NO;
-    return [LFLoadBlacklist() containsObject:key];
-}
-
-static void LFAddBlacklist(NSString *key) {
-    if (!key.length) return;
-    NSMutableArray *bl = LFLoadBlacklist();
-    if ([bl containsObject:key]) return;
-    [bl addObject:key];
-    while (bl.count > 40) [bl removeObjectAtIndex:0];   // 只留最近 40 条
-    [bl writeToFile:kLFBlacklist atomically:YES];
-    NSLog(@"[LyricFlowX] 已隔离曲目：%@", key);
-    LFTrace("blacklist += %s (total %lu)", key.UTF8String, (unsigned long)bl.count);
-
-    // 兜底：如果已经隔离了 5 首不同的歌，说明问题不在某一首歌身上，
-    // 而是这套渲染在这台机器上根本跑不稳。与其让你一直注销，不如整体停用，
-    // 至少手机是能用的；设置里可以一键解除。
-    if (bl.count >= 5) {
-        [@"1" writeToFile:@"/var/mobile/Library/Preferences/.lfx_disabled" atomically:YES
-                 encoding:NSUTF8StringEncoding error:NULL];
-        LFTrace("safe-mode: 已隔离 %lu 首，整体停用插件", (unsigned long)bl.count);
-    }
-}
-
-/// 启动时调用：上一轮遗留下来的 inflight 标记 = 上次崩在这首歌上。
-/// 用文件修改时间做窗口（15 分钟），避免正常关机/隔夜重启被误判成「刚崩过」。
-static NSString *gLFLastPoisonKey = nil;   // 本次启动刚隔离掉的曲目（用于提示用户）
-
-static void LFCheckInflight(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *path = kLFInflight;
-    if (![fm fileExistsAtPath:path]) return;
-
-    NSString *s = [NSString stringWithContentsOfFile:path
-                                            encoding:NSUTF8StringEncoding
-                                               error:NULL];
-    NSString *key = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-
-    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
-    NSDate *mtime = attrs[NSFileModificationDate];
-    NSTimeInterval age = mtime ? -[mtime timeIntervalSinceNow] : 1e9;
-
-    if (key.length && age >= 0 && age < 900) {
-        LFAddBlacklist(key);
-        gLFLastPoisonKey = key;
-        LFTrace("boot: 上轮崩在 [%s]（%.0fs 前），已隔离", key.UTF8String, age);
-    } else if (key.length) {
-        NSLog(@"[LyricFlowX] inflight 标记过期（%.0fs），不隔离：%@", age, key);
-        LFTrace("boot: inflight 过期 %.0fs，不隔离 %s", age, key.UTF8String);
-    }
-    [fm removeItemAtPath:path error:NULL];
 }
 
 // ---------- 管理器 ----------
@@ -312,18 +184,10 @@ static void LFCheckInflight(void) {
 @property (nonatomic) NSTimeInterval lyricFetchedAt;
 @property (nonatomic) NSTimeInterval lastReassert;
 
-/// 当前正在「观察」的曲目（已经铺了歌词、还没确认安全）
-@property (nonatomic, copy) NSString *inflightKey;
-@property (nonatomic) NSTimeInterval inflightAt;
-@property (nonatomic) NSTimeInterval inflightTouchedAt;
-/// 已经提示过「这首歌被跳过」的曲目，避免每 3 秒弹一次
-@property (nonatomic, copy) NSString *blacklistNotifiedKey;
-
 + (instancetype)shared;
 - (void)startIfNeeded;
 - (void)attachOverlayIfNeeded;
 - (void)fetchLyricsForCurrent;
-- (void)markInflight:(NSString *)key;
 - (void)timerTickInner;
 
 /// MediaRemote 上报的 elapsed 是否「真的推进了」。
@@ -356,12 +220,23 @@ static void LFCheckInflight(void) {
 }
 
 - (void)start {
-    // 先处理上一轮遗留的「崩在哪首歌」标记，再开始干活
-    @try {
-        LFCheckInflight();
-    } @catch (__unused NSException *e) {}
-
     LFLoadMediaRemote();
+
+    // 旧版的崩溃保护 / 单曲隔离已经整体移除，它们留下的标记文件同样清掉。
+    // 丢到后台队列做，绝不在锁屏出现这条路径上碰磁盘。
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        NSArray<NSString *> *stale = @[
+            @"/var/mobile/Library/Preferences/.lfx_alive",
+            @"/var/mobile/Library/Preferences/.lfx_disabled",
+            @"/var/mobile/Library/Preferences/.lfx_booting",
+            @"/var/mobile/Library/Preferences/.lfx_inflight",
+            @"/var/mobile/Library/Preferences/.lfx_blacklist.plist",
+        ];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *p in stale) {
+            [fm removeItemAtPath:p error:NULL];
+        }
+    });
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (gMRNotifInfoDidChange) {
@@ -471,14 +346,6 @@ static void LFCheckInflight(void) {
         s.currentTrackKey = [NSString stringWithFormat:@"%@_%@", title, artist ?: @""];
 
         if (changed) {
-            // 换歌了：上一首的「罪证」不再有效，清掉。
-            // （如果上一首已经把系统搞崩，根本走不到这里 —— 标记会留在盘上，
-            //   下次启动就被隔离掉了。这正是我们要的效果。）
-            if (s.inflightKey.length && ![s.inflightKey isEqualToString:LFInflightKey(title, artist)]) {
-                s.inflightKey = nil;
-                s.inflightAt = 0;
-                [[NSFileManager defaultManager] removeItemAtPath:kLFInflight error:NULL];
-            }
             LFTrace("track: %s | %s (dur %.0f)", title.UTF8String, artist.UTF8String, duration);
             s.currentOffset = [[LFPreferences shared] offsetForTrackKey:s.currentTrackKey];
             s.overlay.currentOffset = s.currentOffset;
@@ -546,19 +413,7 @@ static void LFCheckInflight(void) {
         NSString *artist = self.currentArtist;
         if (!title.length) return;
 
-        // 这首歌以前把 SpringBoard 带崩过 → 直接跳过，只给一句提示，绝不再碰它的歌词数据
-        NSString *key = LFInflightKey(title, artist);
-        if (LFIsBlacklisted(key)) {
-            // 把重试计时推到 10 分钟后：这首歌不再重试，也不会每 3 秒弹一次提示
-            self.lyricFetchedAt = CACurrentMediaTime() + 600;
-            if (![key isEqualToString:self.blacklistNotifiedKey]) {
-                self.blacklistNotifiedKey = key;
-                [self.overlay clear];
-                [self.overlay showToast:@"该曲目曾导致系统不稳定，已跳过歌词"];
-            }
-            return;
-        }
-
+        NSString *key = LFTrackKey(title, artist);
         self.lyricFetchedAt = CACurrentMediaTime();
         NSTimeInterval duration = self.currentDuration;
         LFTrace("fetch start: %s (dur %.0f)", key.UTF8String, duration);
@@ -572,9 +427,6 @@ static void LFCheckInflight(void) {
                 if (![title isEqualToString:s.currentTitle]) return;   // 已经切歌
                 if (t.lines.count) {
                     LFTrace("fetch ok: %lu lines", (unsigned long)t.lines.count);
-                    // 马上要铺行了 —— 先落「正在处理这首歌」的标记。
-                    // 如果这一份数据真会把 SpringBoard 拖死，下次启动就读得到是哪首歌。
-                    [s markInflight:key];
                     LFTrace("render begin");
                     [s.overlay setLyricTrack:t];
                     LFTrace("render end");
@@ -591,17 +443,6 @@ static void LFCheckInflight(void) {
     } @catch (NSException *e) {
         NSLog(@"[LyricFlowX] fetchLyricsForCurrent 异常（已拦下）: %@", e);
     }
-}
-
-/// 记下「当前这首歌已经铺了歌词」。60 秒内没出事就由 timerTick 撤掉；
-/// 如果这段时间 SpringBoard 崩了，标记会留在盘上，下次启动把这首歌拉黑。
-- (void)markInflight:(NSString *)key {
-    if (!key.length) return;
-    self.inflightKey = key;
-    self.inflightAt = CACurrentMediaTime();
-    self.inflightTouchedAt = self.inflightAt;
-    [key writeToFile:kLFInflight atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    LFTrace("inflight: %s", key.UTF8String);
 }
 
 - (void)scheduleGracefulClear {
@@ -642,10 +483,6 @@ static void LFCheckInflight(void) {
 }
 
 - (void)timerTickInner {
-    // 看门狗心跳：每 20 秒把「我还活着」写进标记文件。
-    // 一旦运行中崩溃，标记的时间戳就停在崩溃前那一刻，下次启动据此判定是崩溃而非正常关机。
-    LFWatchdogHeartbeat();
-
     if (![LFPreferences shared].enabled) return;
 
     // 可见性守护（0.5s 一次）：锁屏层级被系统重建 / 被别的插件压制时，
@@ -680,21 +517,6 @@ static void LFCheckInflight(void) {
         NSTimeInterval now1 = CACurrentMediaTime();
         if (now1 - self.lyricFetchedAt > 3.0) {
             [self fetchLyricsForCurrent];
-        }
-    }
-
-    // 只要这首歌还在放、歌词还在屏上，就持续把「罪证」刷新成现在。
-    //
-    // 旧版写的是「安稳活过 60 秒就撤掉标记」，这等于只认『一开始就崩』：
-    // 播了两分钟才崩的那种，标记早就被删了，下次启动查不到，于是永远循环、
-    // 永远隔离不掉——这就是你说的「还是无限注销」。
-    // 现在改成：切到别的歌才撤标记。于是任何时刻崩，重启后都能准确算到这首歌头上。
-    if (self.inflightKey.length) {
-        NSTimeInterval tn = CACurrentMediaTime();
-        if (tn - self.inflightTouchedAt > 10.0 && [self.overlay hasLyrics]) {
-            self.inflightTouchedAt = tn;
-            [self.inflightKey writeToFile:kLFInflight atomically:YES
-                                 encoding:NSUTF8StringEncoding error:NULL];
         }
     }
 
@@ -792,20 +614,6 @@ static void LFCheckInflight(void) {
     self.overlay.frame = CGRectMake(0, y, W, H * 0.54);
     [self.hostView bringSubviewToFront:self.overlay];
 
-    // 上次启动崩在某首歌上，这次已经把它隔离掉了 —— 明确告诉用户是哪一首，
-    // 这样他知道「这首歌为什么没歌词」，也不用再猜。
-    if (gLFLastPoisonKey.length) {
-        NSString *key = gLFLastPoisonKey;
-        gLFLastPoisonKey = nil;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            typeof(self) s2 = weakSelf;
-            if (!s2) return;
-            [s2.overlay showToast:[NSString stringWithFormat:@"上次崩溃的曲目已隔离：%@", key]];
-        });
-    }
-
     [self refreshNowPlaying];
 }
 
@@ -874,9 +682,6 @@ static void LFCheckInflight(void) {
 %end
 
 %ctor {
-    // 看门狗判定本次不该加载 → 一条语句都不执行，SpringBoard 照常启动
-    if (LFWatchdogCheckAndArm()) return;
-
     // 崩溃现场（黑匣子）：只做两件极轻的事 —— 注册异常处理器、必要时清空旧日志。
     // 绝不在这里 dlopen / 读偏好 / 建 runloop，那些都会拖死 SpringBoard 启动。
     LFTrimTraceIfNeeded();
@@ -884,5 +689,4 @@ static void LFCheckInflight(void) {
     LFTrace("---- boot ----");
 
     %init(LFMain);
-    // 之后靠 timerTick 里的 LFWatchdogHeartbeat 维持「我还活着」的时间戳。
 }

@@ -118,24 +118,6 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>崩溃保护：插件每隔 20 秒记录一次「我还活着」，所以哪怕播放到一半被系统杀掉也能被识别。连续两次异常就自动停用自己，先保证你能进桌面。修好后点下面这个按钮解除。</string>
-		</dict>
-		<dict>
-			<key>cell</key><string>PSButtonCell</string>
-			<key>label</key><string>解除崩溃保护（重新加载插件）</string>
-			<key>action</key><string>resetWatchdog</string>
-		</dict>
-		<dict>
-			<key>cell</key><string>PSGroupCell</string>
-			<key>label</key><string>单曲隔离：某首歌一旦把系统带崩，下次启动会自动把「这一首」拉黑（只跳过它的歌词，其他歌照常）。这里可以查看并清空。</string>
-		</dict>
-		<dict>
-			<key>cell</key><string>PSButtonCell</string>
-			<key>label</key><string>查看 / 清空已隔离的曲目</string>
-			<key>action</key><string>resetBlacklist</string>
-		</dict>
-		<dict>
-			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>崩溃现场：插件会把「切歌 / 取词 / 铺行 / 首次刷新」一步步记下来并立刻写盘。真崩过的话，最后一行就停在出问题的那一步 —— 点下面打开，截图发给开发者即可定位。</string>
 		</dict>
 		<dict>

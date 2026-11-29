@@ -42,7 +42,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 「视图还在、画面没了」，所以每隔 0.5 秒强制把可见状态推回去。
 - (void)reassertVisibility;
 
-/// 底部一句话提示（切样式、曲目被隔离等）
+/// 底部一句话提示（切样式、取词失败等）
 - (void)showToast:(NSString *)text;
 
 @end
