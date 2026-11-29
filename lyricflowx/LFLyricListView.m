@@ -76,6 +76,12 @@ static const NSInteger kLFMaxRows = 500;
 /// 自动量出来的「锁屏播放器卡片上边缘」（window 坐标 y，0 = 没量到）。
 /// 详见 refreshPlayerTopY。
 @property (nonatomic) CGFloat playerTopY;
+/// 播放器卡片这一帧是否真的还看得见（见 refreshPlayerTopY / LFEffectivelyVisible）。
+@property (nonatomic) BOOL playerCardVisible;
+/// 曾经量到过播放器卡片。从没量到过的机型不走「量不到就藏」这条规则，免得把功能整块关死。
+@property (nonatomic) BOOL everSawPlayerCard;
+/// 连续多少次量不到卡片（0.5s 一次）。
+@property (nonatomic) NSInteger cardMissTicks;
 @property (nonatomic) BOOL resumeScheduled;
 @property (nonatomic, strong) NSTimer *resumeTimer;
 
@@ -315,6 +321,13 @@ static const NSInteger kLFMaxRows = 500;
 
 - (void)show {
     if (!_rows.count) return;
+    // 锁屏内容被藏起来了（相机 / 别的全屏界面盖着）就别点亮。
+    // 切歌、取词这些路径都会走到 show，只靠 0.5 秒一次的 reassert 拦，
+    // 中间会闪一下歌词浮在相机上。
+    if (_everSawPlayerCard) {
+        [self refreshPlayerTopY];
+        if (!_playerCardVisible) return;
+    }
     _wantVisible = YES;
     if (self.hidden) self.hidden = NO;
     if (self.alpha < 0.98) {
@@ -362,35 +375,63 @@ static const NSInteger kLFMaxRows = 500;
 /// 「消失」，只是被盖住了，光看 window 判断不出来，得按画面找。
 /// 相机视图可能挂在宿主里（同一层），也可能直接挂在窗口上，所以两边都扫一遍，
 /// 只往下走 4 层、只认「差不多铺满屏幕」的那一层，别被小胶囊/按钮骗到。
-- (BOOL)hostShowsCamera {
-    UIView *host = self.superview;
-    UIWindow *win = self.window;
-    if (!host && !win) return NO;
+/// 类名像不像相机（本地视图 / 远程取景壳子都可能出现）。
+static BOOL LFClassLooksCamera(NSString *cls) {
+    if (!cls.length) return NO;
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"camera", @"viewfinder", @"avcapture", @"campreview", @"cameracontroller"];
+    });
+    NSString *lower = [cls lowercaseString];
+    for (NSString *k in keys) {
+        if ([lower rangeOfString:k].location != NSNotFound) return YES;
+    }
+    if ([cls hasPrefix:@"CAM"] || [cls hasPrefix:@"AVC"]) return YES;
+    return NO;
+}
 
-    NSMutableArray<UIView *> *queue = [NSMutableArray array];
-    if (host) [queue addObject:host];
-    if (win && win != host) [queue addObject:win];
+- (BOOL)hostShowsCamera {
+    UIWindow *win = self.window;
+    UIView *host = self.superview;
+    if (!win && !host) return NO;
 
     CGSize screen = (win ?: host).bounds.size;
     if (screen.width < 1 || screen.height < 1) return NO;
 
+    NSMutableArray<UIView *> *queue = [NSMutableArray array];
+    if (host) [queue addObject:host];
+    if (host.superview) [queue addObject:host.superview];   // 相机可能是宿主的兄弟层
+    if (win && win != host) [queue addObject:win];
+
+    // 也可能是另一个窗口（锁屏相机有时是独立窗口）
+    UIWindowScene *scene = win.windowScene;
+    if (scene) {
+        for (UIWindow *w in scene.windows) {
+            if (w == win || w.hidden || w.alpha < 0.02) continue;
+            [queue addObject:w];
+        }
+    }
+
     NSInteger guard = 0;
-    while (queue.count && guard++ < 400) {
+    while (queue.count && guard++ < 1500) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         if (v == self) continue;                       // 别把自己扫进去
 
-        CGRect r = [v convertRect:v.bounds toView:win ?: host];
-        if (r.size.width >= screen.width * 0.85 && r.size.height >= screen.height * 0.60) {
-            NSString *cls = NSStringFromClass([v class]);
-            if ([cls rangeOfString:@"Camera" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                [cls rangeOfString:@"Viewfinder" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                [cls hasPrefix:@"CAM"] || [cls hasPrefix:@"PU"]) {
-                return YES;
-            }
+        BOOL fullScreen;
+        if ([v isKindOfClass:[UIWindow class]] || !v.superview) {
+            fullScreen = YES;
+        } else {
+            CGRect r = [v convertRect:v.bounds toView:win ?: host];
+            fullScreen = (r.size.width >= screen.width * 0.92 &&
+                          r.size.height >= screen.height * 0.75);
         }
+
+        if (fullScreen && LFClassLooksCamera(NSStringFromClass([v class]))) return YES;
+
         for (UIView *sub in v.subviews) {
-            if (queue.count > 300) break;
+            if (queue.count > 1400) break;
             [queue addObject:sub];
         }
     }
@@ -401,17 +442,33 @@ static const NSInteger kLFMaxRows = 500;
 /// 锁屏上的 Now Playing 卡片会被系统重建、被别的插件压制、被原版 LyricFlow 的
 /// reassert 定时器顺手压掉，光靠一次性的 show 顶不住 —— 1.4.1 也是靠同一个套路活着。
 - (void)reassertVisibility {
-    // 第一道闸：锁屏本身已经不在屏上了（长按相机、解锁、全屏应用）。
-    // 以前这里只判断「我还在某个 window 里」—— 相机把锁屏推开的时候，
-    // 那个 window 还在，于是每 0.5 秒又把 alpha 顶回 1、还顺手 bringSubviewToFront，
-    // 结果就是歌词浮在相机取景框上面，看得见、也点得着。
-    if (!_lockScreenPresented || [self hostShowsCamera]) {
+    // 第一道闸：锁屏 VC 自己报了「不在屏上」（解锁、进全屏应用）。
+    if (!_lockScreenPresented) {
         if (_wantVisible) [self hide];
         return;
     }
 
-    // 先量一次播放器在哪 —— 触摸边界要用（见 touchLimitRatio）
+    // 先量一次播放器：既给触摸边界用（见 touchLimitRatio），也用来判断锁屏内容还在不在。
     [self refreshPlayerTopY];
+
+    // 第二道闸：锁屏内容被系统藏起来了 —— 长按相机进相机就是这种情形。
+    // 锁屏 VC 并不会 disappear（window 还在、子视图也还在），但装着时钟/播放器的
+    // 那一层被整个藏起来，相机画面从下面透上来；我们的歌词挂在它上一层，于是还亮着。
+    // 连续两次（约 1 秒）都量不到才动手，避开正常切换时的瞬时抖动；
+    // 从没量到过卡片的机型不拿这条当依据，免得把功能整块关死。
+    if (_playerCardVisible) {
+        _cardMissTicks = 0;
+    } else if (_everSawPlayerCard) {
+        _cardMissTicks++;
+    } else {
+        _cardMissTicks = 0;
+    }
+
+    if ([self hostShowsCamera] || _cardMissTicks >= 2) {
+        if (_wantVisible) [self hide];
+        return;
+    }
+
     if (!_rows.count) return;
     if (!self.window) return;      // 已经不在任何窗口里（比如已解锁），别硬拉
     _wantVisible = YES;            // 锁屏在，就该看得见
@@ -927,14 +984,32 @@ static const NSInteger kLFMaxRows = 500;
 /// 百分比只能猜个大概（不同机型、不同 iOS 版本卡片高度都不同），所以这里直接去宿主视图里
 /// 找 MediaRemoteUI 那套 NowPlaying 视图，取它的顶边，按真实位置让位；
 /// 找不到（类名变了 / 视图还没建好）就退回设置里的滑块值，行为与以前一致。
+/// 沿 superview 链一路看到窗口：只要有一层 hidden 或 alpha≈0，就等于「看不见」。
+/// 为什么必须看祖先：从锁屏长按打开相机时，SpringBoard 并不是把整个锁屏拆掉，
+/// 而是把「锁屏内容」那一整层藏起来，相机画面从下面透上来。我们的歌词挂在这层的
+/// 上一层（cover sheet 的根视图）上，于是它自己还亮着 —— 只判断自己的 hidden/alpha
+/// 根本发现不了，表现就是歌词浮在取景框上。
+static BOOL LFEffectivelyVisible(UIView *view) {
+    UIView *cur = view;
+    NSInteger guard = 0;
+    while (cur && guard++ < 64) {
+        if (cur.hidden) return NO;
+        if (cur.alpha < 0.02) return NO;
+        if ([cur isKindOfClass:[UIWindow class]]) break;
+        cur = cur.superview;
+    }
+    return YES;
+}
+
 - (void)refreshPlayerTopY {
     UIView *host = self.superview;
-    if (!host || !self.window) { _playerTopY = 0; return; }
+    if (!host || !self.window) { _playerTopY = 0; _playerCardVisible = NO; return; }
 
     CGFloat winH = self.window.bounds.size.height;
     CGFloat winW = self.window.bounds.size.width;
     if (!isfinite(winH) || winH < 200 || !isfinite(winW) || winW < 100) {
         _playerTopY = 0;
+        _playerCardVisible = NO;
         return;
     }
 
@@ -947,7 +1022,7 @@ static const NSInteger kLFMaxRows = 500;
         if (v == self) continue;                       // 别把自己量进去
         for (UIView *sub in v.subviews) [stack addObject:sub];
 
-        if (v.hidden || v.alpha < 0.02 || !v.window) continue;
+        if (!v.window || !LFEffectivelyVisible(v)) continue;   // 连祖先一起看，见上面的注释
 
         NSString *cls = NSStringFromClass([v class]);
         BOOL looksPlayer =
@@ -964,6 +1039,8 @@ static const NSInteger kLFMaxRows = 500;
         if (best <= 0 || r.origin.y < best) best = r.origin.y;   // 取最靠上的那个顶边
     }
     _playerTopY = best;
+    _playerCardVisible = (best > 0);
+    if (_playerCardVisible) _everSawPlayerCard = YES;
 }
 
 /// 当前生效的可触下边界（屏幕高度比例）。滑块值与自动量到的位置取更靠上的那个，

@@ -41,33 +41,22 @@ static NSUserDefaults *LFDefaults(void) {
 - (PSSpecifier *)specifierAtIndexPath:(NSIndexPath *)indexPath;
 @end
 
-/// 把「当前选中项」的标题刷到单元格上。
-/// PSButtonCell 的标题是加载 plist 时从 name 抓的，用 tintColor 画成蓝色，
-/// 而且 reloadSpecifier 之后也不一定重新取字 —— 所以这里直接找到那颗 UILabel
-/// 改文本 + 改颜色，任何系统版本上都能立刻看到新值。
-static void LFApplyRowTitle(UIView *view, NSString *text) {
-    if (!view || !text.length) return;
-    if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *l = (UILabel *)view;
-        if (l.text.length) {
-            l.text = text;
-            l.textColor = [UIColor labelColor];
-        }
-    } else if ([view isKindOfClass:[UIButton class]]) {
-        UIButton *b = (UIButton *)view;
-        if ([[b titleForState:UIControlStateNormal] length]) {
-            [b setTitle:text forState:UIControlStateNormal];
-            [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        }
-    }
-    for (UIView *sub in view.subviews) LFApplyRowTitle(sub, text);
+@implementation LFPRootListController {
+    BOOL _labelsDirty;
 }
-
-@implementation LFPRootListController
 
 - (NSArray *)specifiers {
     if (!_specifiers) {
         _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
+        // 载入后立刻把「当前值」写进 label —— 单元格是后面才创建的，
+        // 第一次画出来就已经是新值，不需要 reload，也不会闪。
+        // 包一层 @try：这一步出任何问题都不该让整个设置面板打不开。
+        @try {
+            [self applyChoiceLabels];
+            _labelsDirty = NO;
+        } @catch (__unused NSException *e) {
+            NSLog(@"[LyricFlowX] prefs 初始化标题失败: %@", e);
+        }
     }
     return _specifiers;
 }
@@ -80,38 +69,28 @@ static void LFApplyRowTitle(UIView *view, NSString *text) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self refreshChoiceRows];
+    [self applyChoiceLabels];
+    // 只在「值真的变了」时整表重画一次。
+    // 3.6.6 在这里对每个 specifier 调 reloadSpecifier: —— 那是两件事同时踩雷：
+    //   ① viewWillAppear 时表格还没建好，reload 一个不存在的行直接抛
+    //      NSInternalInconsistencyException；
+    //   ② 在遍历 [self specifiers] 的过程中让它重排，属于边枚举边改数组。
+    // 结果就是「点进设置就闪退」。整表 reloadData 没有这两个问题。
+    if (_labelsDirty) {
+        _labelsDirty = NO;
+        @try {
+            if (self.isViewLoaded && self.table) [self.table reloadData];
+        } @catch (__unused NSException *e) {
+            NSLog(@"[LyricFlowX] prefs reload 失败: %@", e);
+        }
+    }
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    // 从二级选择页返回时，viewWillAppear 里刚设的 label 有时候还没落到单元格上，
-    // 表格也没完全就绪。这里再刷一次，保证外面那行标题一定是新值。
-    [self refreshChoiceRows];
-}
-
-/// 每行真正画出来之前再校一遍：不管 PL 内部怎么复用单元格、怎么缓存标题，
-/// 这一行显示的永远是当前设置值（蓝色也在这里被换回普通文字色）。
-- (void)tableView:(UITableView *)tableView
-  willDisplayCell:(UITableViewCell *)cell
-forRowAtIndexPath:(NSIndexPath *)indexPath {
-    PSSpecifier *spec = nil;
-    if ([self respondsToSelector:@selector(specifierAtIndexPath:)]) {
-        spec = [self specifierAtIndexPath:indexPath];
-    }
-    NSString *title = spec ? [self choiceTitleForSpecifier:spec] : nil;
-    if (!title) return;
-    if (![[spec propertyForKey:@"label"] isEqual:title]) {
-        [spec setProperty:title forKey:@"label"];
-    }
-    LFApplyRowTitle(cell, title);
-    if (cell.textLabel.text.length) {
-        cell.textLabel.text = title;
-        cell.textLabel.textColor = [UIColor labelColor];
-        if (cell.textLabel.bounds.size.width > cell.contentView.bounds.size.width * 0.55) {
-            cell.textLabel.textAlignment = NSTextAlignmentLeft;
-        }
-    }
+    // 兜底再算一次（不重画）：某些系统版本上 viewWillAppear 时 plist 还没展开，
+    // 值算不出来，下一帧补上。这里绝不 reload，避免又踩上面的坑。
+    [self applyChoiceLabels];
 }
 
 /// 兜底：不依赖 PL 的按钮派发，直接在「这一行被选中」时处理。
@@ -222,7 +201,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [d setInteger:value forKey:key];
     [d synchronize];
     notify_post("com.danny.lyricflowx/prefsDidChange");   // 立刻让 SpringBoard 里的 tweak 重排
-    [self refreshChoiceLabels];
+    [self applyChoiceLabels];     // 只改文字，重画交给返回时的 viewWillAppear
 }
 
 /// 把「当前选中项」写回按钮标题，回到设置页一眼就能看出选的是什么。
@@ -250,25 +229,23 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     return nil;
 }
 
-- (void)refreshChoiceLabels {
-    for (PSSpecifier *s in [self specifiers]) {
+/// 把「当前选中项」写回每一行的 label。返回后由调用方决定要不要重画整表。
+/// 注意：这里**只改 label**，不调 reloadSpecifier、不碰单元格 —— 上面那段注释说的
+/// 两处崩溃都来自这两个动作。PSSpecifier 的 name 就是 label 的别名，
+/// 所以改完 label，新创建的单元格天然带着新文字。
+- (void)applyChoiceLabels {
+    NSArray<PSSpecifier *> *all = _specifiers;
+    if (!all.count) return;
+    // 拿一份拷贝再遍历：setProperty 有可能会让 PL 重排自己的数组，
+    // 直接对着 all 枚举就是「边枚举边改」，属于崩溃高发区。
+    for (PSSpecifier *s in [all copy]) {
         NSString *label = [self choiceTitleForSpecifier:s];
         if (!label) continue;
         if (![label isEqualToString:[s propertyForKey:@"label"]]) {
             [s setProperty:label forKey:@"label"];
+            _labelsDirty = YES;
         }
-        // PSButtonCell 的文字是加载 plist 时从 name 取的；只改 label 不会重新取字，
-        // 这就是「选了字体但外面那行还是旧的」的根因。两个都写一遍。
-        @try { [s setValue:label forKey:@"name"]; } @catch (__unused NSException *e) {}
-        [self reloadSpecifier:s];
     }
-}
-
-/// 改完属性还不够：单元格里已经画好的那颗字不会自己变，整表重画一次，
-/// 让 willDisplayCell 把每一行的标题重新写到 label 上。
-- (void)refreshChoiceRows {
-    [self refreshChoiceLabels];
-    [self.tableView reloadData];
 }
 
 /// 崩溃现场（黑匣子）。插件在关键阶段都会往 .lfx_trace.log 追加一行，
