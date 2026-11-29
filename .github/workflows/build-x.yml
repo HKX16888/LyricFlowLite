@@ -25,6 +25,21 @@ jobs:
           curl -sL -o "$PF/Preferences.tbd" \
             "https://raw.githubusercontent.com/theos/sdks/master/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks/Preferences.framework/Preferences.tbd"
 
+      - name: Control sanity check
+        run: |
+          cd lyricflowx
+          # Theos 打包时会自动追加 Installed-Size，control 里再手写一行就会重复，dpkg 拒收
+          if grep -qi '^Installed-Size' control; then
+            echo "::error::control 里不要手写 Installed-Size（打包器会自动加），否则 dpkg 报 duplicate value"
+            exit 1
+          fi
+          dup=$(grep -v '^ ' control | grep ':' | cut -d: -f1 | sort | uniq -d)
+          if [ -n "$dup" ]; then
+            echo "::error::control 有重复字段: $dup"
+            exit 1
+          fi
+          echo "control OK:"; grep -v '^ ' control | grep ':' | cut -d: -f1 | tr '\n' ' '; echo
+
       - name: Build package
         run: |
           cd lyricflowx
