@@ -587,8 +587,8 @@ static const NSInteger kLFMaxRows = 500;
     _resumeTimer = nil;
 }
 
-/// 停手 4.5 秒后才把控制权还给自动跟随。
-/// 旧版是 2 秒，而且用的是 dispatch_after —— 排进队列就收不回来：
+/// 停手一会儿之后才把控制权还给自动跟随，具体几秒在设置里调（默认 4.5s）。
+/// 旧版是写死的 2 秒，而且用的是 dispatch_after —— 排进队列就收不回来：
 /// 手指一抬就排了 2 秒的队，惯性还在滑的时候自动跟随就抢回去了，
 /// 甚至用户又开始拖了，那个旧 block 照样把 _userScrolling 清成 NO。
 /// 于是「还没滑完就跳回正在播放那句」。现在改成可取消的定时器，
@@ -600,8 +600,11 @@ static const NSInteger kLFMaxRows = 500;
 
     if (_scroll.isDragging || _scroll.isDecelerating) return;   // 等 didEndDecelerating
 
+    NSTimeInterval delay = [LFPreferences shared].resumeDelaySeconds;
+    if (!isfinite(delay) || delay < 0.5) delay = 4.5;
+
     __weak typeof(self) weakSelf = self;
-    NSTimer *t = [NSTimer timerWithTimeInterval:4.5 repeats:NO block:^(NSTimer *timer) {
+    NSTimer *t = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer) {
         typeof(self) s = weakSelf;
         if (!s) return;
         s->_resumeTimer = nil;

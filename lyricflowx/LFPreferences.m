@@ -16,6 +16,8 @@ static NSString * const kKeyTapLineToSeek      = @"tapLineToSeek";
 static NSString * const kKeyLongPressOffset    = @"longPressOffsetEnabled";
 static NSString * const kKeyFollowArtworkColor = @"followArtworkColor";
 static NSString * const kKeyFontScale          = @"lyricFontScale";
+static NSString * const kKeyVerticalOffset     = @"lyricVerticalOffset";
+static NSString * const kKeyResumeDelay        = @"resumeDelaySeconds";
 static NSString * const kKeyOffsets            = @"offsets";
 
 static void _prefsChanged(CFNotificationCenterRef center, void *observer,
@@ -120,6 +122,20 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
 
 - (CGFloat)fontSize {
     return 22.0 * [self lyricFontScale];
+}
+
+- (CGFloat)lyricVerticalOffset {
+    CGFloat v = [self doubleForKey:kKeyVerticalOffset defaultValue:0];
+    if (v < -200) v = -200;
+    if (v > 200) v = 200;
+    return v;
+}
+
+- (NSTimeInterval)resumeDelaySeconds {
+    CGFloat v = [self doubleForKey:kKeyResumeDelay defaultValue:4.5];
+    if (v < 0.5) v = 0.5;
+    if (v > 15.0) v = 15.0;
+    return (NSTimeInterval)v;
 }
 
 #pragma mark - 偏移量持久化（按曲目）

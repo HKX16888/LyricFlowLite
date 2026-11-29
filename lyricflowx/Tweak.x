@@ -777,10 +777,19 @@ static void LFCheckInflight(void) {
         [self.hostView addSubview:self.overlay];
     }
 
-    // 歌词区：屏幕 13% ~ 67%，下面留给 iOS 原生播放器
+    // 歌词区：默认屏幕 13% ~ 67%，下面留给 iOS 原生播放器。
+    // 上下位置可以在设置里用滑块微调（负=上移），改完立刻生效 ——
+    // 偏好变化的回调会再走一遍 attachOverlayIfNeeded，这里就是唯一的重排入口。
+    // 夹在 -2%~36% 之间：再往上会顶到时钟，再往下会压到播放器。
     CGFloat W = self.hostView.bounds.size.width;
     CGFloat H = self.hostView.bounds.size.height;
-    self.overlay.frame = CGRectMake(0, H * 0.13, W, H * 0.54);
+    CGFloat y = H * 0.13 + [LFPreferences shared].lyricVerticalOffset;
+    if (!isfinite(y)) y = H * 0.13;
+    CGFloat minY = -H * 0.02;
+    CGFloat maxY = H * 0.36;
+    if (y < minY) y = minY;
+    if (y > maxY) y = maxY;
+    self.overlay.frame = CGRectMake(0, y, W, H * 0.54);
     [self.hostView bringSubviewToFront:self.overlay];
 
     // 上次启动崩在某首歌上，这次已经把它隔离掉了 —— 明确告诉用户是哪一首，

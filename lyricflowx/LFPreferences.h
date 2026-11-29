@@ -41,6 +41,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 字号倍数（0.8 ~ 1.4）
 @property (nonatomic, readonly) CGFloat lyricFontScale;
 
+/// 歌词整体上下偏移（pt，负=上移，正=下移，范围 -200 ~ 200）
+@property (nonatomic, readonly) CGFloat lyricVerticalOffset;
+
+/// 手动滑动歌词后，等多少秒才恢复自动跟随（0.5 ~ 15）
+@property (nonatomic, readonly) NSTimeInterval resumeDelaySeconds;
+
 /// 歌词主字号（基准 22pt × 倍数）
 @property (nonatomic, readonly) CGFloat fontSize;
 
