@@ -1,6 +1,6 @@
 Package: com.danny.lyricflowx
 Name: LyricFlowX 锁屏歌词
-Version: 3.4.7
+Version: 3.4.8
 Architecture: iphoneos-arm64
 Description: 给 iOS 原生锁屏播放器补上缺失的滚动歌词
  LyricFlowX 不是又一个「自带播放器」的锁屏插件，而是直接接管系统锁屏
@@ -28,13 +28,14 @@ Description: 给 iOS 原生锁屏播放器补上缺失的滚动歌词
  「设置 → LyricFlowX」里，默认值即为推荐配置，装上就能用。
  .
  【更新日志】
+ 3.4.8 修往下翻歌词越翻越空、点远处歌词跳不过去；修锁屏下拉搜索后歌词点不动
  3.4.7 回退至 3.4.4 稳定基线，仅保留时间轴修复
  3.4.6 修「回到锁屏歌词停在上次进度」
  3.4.4 单曲隔离改为持续观察，修歌词层内存泄漏
  3.4.2 单曲隔离，修带符号歌名搜索失败
  3.3.0 修歌词被遮罩裁切不可见
  3.0.0 重写歌词层，三种排版与逐字扫光
-Maintainer: HKX16888 <hkx16888@users.noreply.github.com>
-Author: HKX16888
+Maintainer: 忘記也可以.
+Author: 忘記也可以.
 Section: Tweaks
 Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)

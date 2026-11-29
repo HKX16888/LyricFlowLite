@@ -70,6 +70,8 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic, copy) NSString *trackSignature;
 @property (nonatomic) NSInteger activeIndex;
 @property (nonatomic) NSInteger lastAppliedIndex;
+/// 上一次做景深排版时用的「中心行」。用户翻歌词时用来判断要不要重排。
+@property (nonatomic) NSInteger styledAnchor;
 @property (nonatomic) BOOL userScrolling;
 @property (nonatomic) BOOL resumeScheduled;
 
@@ -99,6 +101,7 @@ static const NSInteger kLFMaxRows = 500;
         self.clipsToBounds = NO;
         self.alpha = 0;
         _activeIndex = NSNotFound;
+        _styledAnchor = NSNotFound;
         _rows = [NSMutableArray array];
 
         _scroll = [[UIScrollView alloc] initWithFrame:self.bounds];
@@ -315,6 +318,21 @@ static const NSInteger kLFMaxRows = 500;
     _link.paused = NO;
 }
 
+/// 锁屏下拉出来的搜索界面是不是正摆在上面。
+/// 只看「可见、有尺寸、类名带 Search」的兄弟视图 —— 判断失败最多是歌词压在搜索页上（不好看但不影响使用），
+/// 反过来（误判成有搜索而不抬层级）才会让歌词重新摸不着，所以宁可宽松一点。
++ (BOOL)hostShowsSearch:(UIView *)host {
+    for (UIView *v in host.subviews) {
+        if (v.hidden || v.alpha < 0.05 || !v.userInteractionEnabled) continue;
+        if (v.bounds.size.width < 1 || v.bounds.size.height < 1) continue;
+        NSString *cls = NSStringFromClass([v class]);
+        if ([cls rangeOfString:@"Search" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 /// 每 0.5 秒被管理器调用一次：把「我应该是可见的」这件事反复推回去。
 /// 锁屏上的 Now Playing 卡片会被系统重建、被别的插件压制、被原版 LyricFlow 的
 /// reassert 定时器顺手压掉，光靠一次性的 show 顶不住 —— 1.4.1 也是靠同一个套路活着。
@@ -330,6 +348,21 @@ static const NSInteger kLFMaxRows = 500;
 
     if (_fadeMask.frame.size.height < 1) _fadeMask.frame = _viewport.bounds;
     if (!_viewport.layer.mask) _viewport.layer.mask = _fadeMask;
+
+    // 触摸相关的开关被别人改掉时按回来（搜索/通知中心回来之后出现过整块摸不着）
+    self.userInteractionEnabled = YES;
+    _viewport.userInteractionEnabled = YES;
+    _scroll.userInteractionEnabled = YES;
+    _scroll.scrollEnabled = YES;
+
+    // 层级自检：从锁屏下拉 Spotlight 搜索再回来时，系统会把播放器那套视图重新插到我们上面。
+    // 上面那层是透明的，所以歌词照样看得见，但所有触摸都被它吃掉了 ——
+    // 表现正是「能显示、点不动、也滑不动」，回桌面再拉一次控制中心触发重建才恢复。
+    // 每 0.5 秒检查一次，只要不是最上层就重新抬起来；搜索界面正在屏上时不抬，免得歌词压在搜索结果上。
+    UIView *host = self.superview;
+    if (host && host.subviews.lastObject != self && ![LFLyricListView hostShowsSearch:host]) {
+        [host bringSubviewToFront:self];
+    }
 
     // 行被别的代码设成透明/隐藏时，强制按当前距离重刷一遍
     NSInteger active = _activeIndex;
@@ -394,25 +427,63 @@ static const NSInteger kLFMaxRows = 500;
     if (_link.paused && self.window && self.alpha > 0.05) _link.paused = NO;
 }
 
-- (void)applyActiveIndexAnimated:(BOOL)animated {
-    NSInteger active = _activeIndex;
-    if (active == NSNotFound) active = 0;
+/// 屏幕中心此刻压着哪一行（二分：_rows 按 y 递增排列）。
+- (NSInteger)visualAnchorIndex {
     NSInteger n = (NSInteger)_rows.count;
+    if (n == 0) return NSNotFound;
+    CGFloat midY = _scroll.contentOffset.y + self.bounds.size.height / 2.0;
+    if (!isfinite(midY)) return NSNotFound;
+    NSInteger lo = 0, hi = n - 1;
+    while (lo < hi) {
+        NSInteger m = (lo + hi) / 2;
+        LFLyricRow *r = _rows[m];
+        if (CGRectGetMidY(r.frame) < midY) lo = m + 1; else hi = m;
+    }
+    return lo;
+}
+
+- (void)applyActiveIndexAnimated:(BOOL)animated {
+    NSInteger n = (NSInteger)_rows.count;
+    if (n == 0) return;
+
+    // 景深中心：自动跟随时跟着播放行走；用户自己翻歌词时跟着屏幕中心走。
+    // 之前一律以播放行为中心，于是「往下翻十几行」= 那些行全部落在 10 行之外，
+    // 被当成远处行折叠成 alpha 0 —— 一路往下滑就是一路灭掉，滑到最后整块空白。
+    NSInteger anchor = _activeIndex;
+    if (_userScrolling) {
+        NSInteger va = [self visualAnchorIndex];
+        if (va != NSNotFound) anchor = va;
+    }
+    if (anchor == NSNotFound) {
+        anchor = [self visualAnchorIndex];
+        if (anchor == NSNotFound) anchor = 0;
+    }
+
+    // 折叠只按「在不在视野里」判断，不再按「离中心行多远」。
+    // 视野外的行反正看不见，折叠掉省下的才是真开销（每行一个 CAFilter 高斯模糊）；
+    // 视野内的行无论如何都要正常上色，否则就是看得见的空白。
+    CGFloat visTop = _scroll.contentOffset.y - self.bounds.size.height * 0.5;
+    CGFloat visBottom = _scroll.contentOffset.y + self.bounds.size.height * 1.5;
+    if (!isfinite(visTop) || !isfinite(visBottom)) {
+        visTop = -CGFLOAT_MAX / 4;
+        visBottom = CGFLOAT_MAX / 4;
+    }
+
     for (NSInteger i = 0; i < n; i++) {
-        NSInteger d = i - active;
-        // 只处理当前行上下 10 行：更远的行本来就在遮罩外看不见，
-        // 却要每帧算一次衰减、并且各自挂一个 CAFilter 高斯模糊。
-        // 一首 500 行的长歌词 = 500 个滤镜，内存+GPU 一起炸，
-        // 表现就是「特定一首歌必定无限注销」。
-        if (labs((long)d) > 10) {
-            [_rows[i] setCollapsed:YES];
+        LFLyricRow *row = _rows[i];
+        if (CGRectGetMaxY(row.frame) < visTop || CGRectGetMinY(row.frame) > visBottom) {
+            [row setCollapsed:YES];
             continue;
         }
-        [_rows[i] setCollapsed:NO];
+        [row setCollapsed:NO];
+        NSInteger d = i - anchor;
+        if (d > 10) d = 10;      // 远处统一用最暗那一档，避免越远越算
+        if (d < -10) d = -10;
         BOOL near = labs((long)d) <= 2;
-        [_rows[i] updateDistance:d mode:[self mode] prefs:[LFPreferences shared]
-                        animated:(animated && near)];
+        [row updateDistance:d mode:[self mode] prefs:[LFPreferences shared]
+                  animated:(animated && near)];
     }
+    _styledAnchor = anchor;
 }
 
 #pragma mark - 滚动
@@ -451,6 +522,12 @@ static const NSInteger kLFMaxRows = 500;
             if (cur != target) _scroll.contentOffset = CGPointMake(0, target);
             return;
         }
+        // 用户翻到很远的地方、停下等自动跟随接管时，差一屏以上就直接对齐。
+        // 否则 0.16 的插值会从几十行外一路糊着滑回来，观感像整块歌词被拽走。
+        if (fabs(delta) > self.bounds.size.height * 1.2) {
+            _scroll.contentOffset = CGPointMake(0, target);
+            return;
+        }
         // 临界阻尼感：0.16 的插值系数，60fps 下大约 0.35s 到位，不飘不跳
         CGFloat next = cur + delta * 0.16;
         _scroll.contentOffset = CGPointMake(0, next);   // x 恒为 0，杜绝水平偏移
@@ -477,6 +554,16 @@ static const NSInteger kLFMaxRows = 500;
     }
     if (o.x != 0) {
         scrollView.contentOffset = CGPointMake(0, o.y);
+    }
+
+    // 手动翻歌词时，屏幕中心会一行一行地换。中心行变了就重排一次景深，
+    // 否则新滑进来的行还挂着「视野外折叠」的 alpha 0，看得见滚不动、字是空的。
+    // 只在跨行时重排（二分查一次），不是每帧重排几百行。
+    if (_userScrolling && _rows.count) {
+        NSInteger va = [self visualAnchorIndex];
+        if (va != NSNotFound && va != _styledAnchor) {
+            [self applyActiveIndexAnimated:NO];
+        }
     }
 }
 
@@ -531,6 +618,10 @@ static const NSInteger kLFMaxRows = 500;
     LFLyricRow *row = [self rowAtPoint:[gr locationInView:self]];
     if (!row) return;
     if (row.rowIndex == _activeIndex) return;
+    // 点的是别的那一句（可能是翻出去十几行点的）：先结束「浏览态」，
+    // 让自动跟随立刻接管并对齐到这一句，不必等 2 秒的恢复计时器。
+    _userScrolling = NO;
+    [self cancelResume];
     [self.delegate lyricListView:self didSelectLineAtTime:row.line.time];
     UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [g impactOccurred];
@@ -698,19 +789,24 @@ static const NSInteger kLFMaxRows = 500;
 
 #pragma mark - 触摸穿透
 
-/// 只在「当前行上下约 2.5 行」内接收触摸，其余穿透给锁屏。
-/// 这段区域足够滚歌词、点左右滑切样式，又不会挡住底部上滑解锁。
+/// 触摸判定分两层：
+/// 1) 只在歌词区中段接收（顶部留给系统下拉通知中心 / 搜索，底部留给上滑解锁）；
+/// 2) 必须真的压在一行字上，空白处照旧穿透给锁屏。
+///
+/// 这里**不能**再拿「当前播放行」当中心算范围。旧版是 `fabs(point.y - 播放行中心) <= 96`，
+/// 一旦用户往下翻了十几行（或 activeIndex 还停留在解锁前的旧值、contentOffset 却已经归位），
+/// 播放行中心就跑到屏幕外去了 —— 判定全部失败，表现正是「歌词看得见，但点不动、也滑不动」。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.05) return nil;
-    if (_activeIndex != NSNotFound && _activeIndex < (NSInteger)_rows.count) {
-        LFLyricRow *row = _rows[_activeIndex];
-        CGFloat centerY = row.frame.origin.y + row.bounds.size.height / 2.0 - _scroll.contentOffset.y;
-        CGFloat band = MAX(96.0, row.bounds.size.height * 2.5);
-        if (fabs(point.y - centerY) <= band) {
-            return [super hitTest:point withEvent:event];
-        }
-    }
-    return nil;
+    if (!self.userInteractionEnabled) return nil;
+
+    CGFloat h = self.bounds.size.height;
+    if (!isfinite(h) || h < 1) return nil;
+    if (point.y < h * 0.12 || point.y > h * 0.76) return nil;
+
+    if (![self rowAtPoint:point]) return nil;
+
+    return [super hitTest:point withEvent:event];
 }
 
 #pragma mark - 手势代理
