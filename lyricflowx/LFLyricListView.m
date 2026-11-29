@@ -67,6 +67,40 @@ static BOOL LFHasOpaqueBacking(UIView *view, UIView *stopAt) {
     return NO;
 }
 
+/// 把视图树写进黑匣子日志（设置里「查看上次崩溃现场」能直接看到）。
+/// 只在「Camera 进程在跑，但我们没能判定出遮挡」时调用，5 秒最多一次 ——
+/// 这样万一判据还是不灵，下一次就有真实的类名和层级可依，不用再靠猜。
+static void LFDumpViewToFile(FILE *fp, UIView *v, int depth) {
+    if (!v || depth > 3) return;
+    char pad[40];
+    memset(pad, ' ', sizeof(pad));
+    int n = depth * 2;
+    if (n > 30) n = 30;
+    pad[n] = '\0';
+    CGRect r = v.frame;
+    fprintf(fp, "%s%s  %.0f,%.0f %.0fx%.0f  hidden=%d alpha=%.2f\n",
+            pad, NSStringFromClass([v class]).UTF8String,
+            r.origin.x, r.origin.y, r.size.width, r.size.height,
+            v.hidden ? 1 : 0, v.alpha);
+    NSInteger i = 0;
+    for (UIView *sub in v.subviews) {
+        if (i++ >= 24) { fprintf(fp, "%s  ...\n", pad); break; }
+        LFDumpViewToFile(fp, sub, depth + 1);
+    }
+}
+
+static void LFDumpHostOnce(UIView *host) {
+    static CFTimeInterval last = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (last > 0 && now - last < 5.0) return;
+    last = now;
+    FILE *fp = fopen("/var/mobile/Library/Preferences/.lfx_trace.log", "a");
+    if (!fp) return;
+    fprintf(fp, "---- camera up but not detected ----\n");
+    LFDumpViewToFile(fp, host, 0);
+    fclose(fp);
+}
+
 static NSString *LFStyleName(NSInteger mode) {
     switch (mode) {
         case 1:  return @"居中景深模糊";
@@ -534,6 +568,12 @@ static BOOL LFClassLooksCamera(NSString *cls) {
     if ([self hostShowsCamera] || _cardMissTicks >= 2 || [self lockScreenContentOccluded]) {
         if (_wantVisible) [self hide];
         return;
+    }
+
+    // 走到这里说明「相机在跑，但我们没判定出遮挡」——正是还要修的那种情形。
+    // 把真实的视图树记一笔，下次直接对着类名改。
+    if (_wantVisible && LFCameraAppIsRunning()) {
+        LFDumpHostOnce(self.superview);
     }
 
     if (!_rows.count) return;

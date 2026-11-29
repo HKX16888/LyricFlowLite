@@ -28,6 +28,7 @@ Description: 给 iOS 原生锁屏播放器补上缺失的滚动歌词
  「设置 → LyricFlowX」里，默认值即为推荐配置，装上就能用。
  .
  【更新日志】
+ 3.6.12 相机在跑但没判定出遮挡时，把锁屏视图树写进黑匣子日志（设置里「查看上次崩溃现场」可看），备用排查
  3.6.11 相机遮挡再加一条结构性判据（内容分支与歌词之间出现满屏层），并给进程探测加 1 秒缓存
  3.6.10 3.6.9 的进程探测被编译掉了（Theos 的 SDK 里没有 libproc.h），改用 dlsym 运行时取符号；相机遮挡确认现在真的可用了
  3.6.9 相机里歌词还亮着：新增「锁屏内容被遮挡」判据 —— 以播放器卡片中心点做 hitTest，命中的视图不属于卡片所在分支、且能确认（Camera 进程在跑 / 该层有实底）就隐去歌词；退出相机自动恢复
@@ -62,4 +63,4 @@ Author: 忘記也可以.
 Section: Tweaks
 Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)
 Architecture: iphoneos-arm64
-Version: 3.6.11
+Version: 3.6.12
