@@ -74,8 +74,11 @@
 			<key>default</key><true/>
 		</dict>
 		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>① 歌词字号：往右字更大，往左更小。1.0 是标准大小；特别长的句子会自动缩小以免超出屏幕。</string>
+		</dict>
+		<dict>
 			<key>cell</key><string>PSSliderCell</string>
-			<key>label</key><string>歌词字号倍数</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>lyricFontScale</string>
 			<key>default</key><real>1.0</real>
@@ -84,18 +87,24 @@
 			<key>showValue</key><true/>
 		</dict>
 		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>② 歌词整体上下位置：往左整块往上挪，往右往下挪（-160 ~ +160 点，中间是默认）。想让正在唱的那一行停在更靠上的地方，就往左拉。</string>
+		</dict>
+		<dict>
 			<key>cell</key><string>PSSliderCell</string>
-			<key>label</key><string>歌词整体位置（负=上移 正=下移）</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>lyricVerticalOffset</string>
 			<key>default</key><real>0</real>
 			<key>min</key><real>-160</real>
 			<key>max</key><real>160</real>
-			<key>showValue</key><true/>
+			<key>showValue</key><false/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>③ 滑动后恢复跟随：你停手之后过几秒，歌词才自动跳回正在播放的那一句。调大=能多停留一会儿，调小=更快追上进度（1 ~ 10 秒）。</string>
 		</dict>
 		<dict>
 			<key>cell</key><string>PSSliderCell</string>
-			<key>label</key><string>滑动后恢复跟随的等待秒数</string>
 			<key>defaults</key><string>com.danny.lyricflowx</string>
 			<key>key</key><string>resumeDelaySeconds</string>
 			<key>default</key><real>4.5</real>

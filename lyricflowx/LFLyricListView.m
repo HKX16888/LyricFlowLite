@@ -819,19 +819,25 @@ static const NSInteger kLFMaxRows = 500;
 #pragma mark - 触摸穿透
 
 /// 触摸判定分两层：
-/// 1) 只在歌词区中段接收（顶部留给系统下拉通知中心 / 搜索，底部留给上滑解锁）；
+/// 1) 屏幕最底部一条留给系统（上滑解锁 / 手电筒相机），最顶上也留给通知中心；
 /// 2) 必须真的压在一行字上，空白处照旧穿透给锁屏。
 ///
-/// 这里**不能**再拿「当前播放行」当中心算范围。旧版是 `fabs(point.y - 播放行中心) <= 96`，
-/// 一旦用户往下翻了十几行（或 activeIndex 还停留在解锁前的旧值、contentOffset 却已经归位），
-/// 播放行中心就跑到屏幕外去了 —— 判定全部失败，表现正是「歌词看得见，但点不动、也滑不动」。
+/// 这里**不能**用「本视图高度的百分比」来划范围。旧版是 12%~76% 的视高，
+/// 一旦用户在设置里把整块歌词往下挪，可见歌词的下半截就掉到 76% 之外 ——
+/// 看得见、点不动，正是「点的地方和歌词对不上」。
+/// 改成按屏幕坐标判断，歌词挪到哪里，可点区域就跟到哪里。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.05) return nil;
     if (!self.userInteractionEnabled) return nil;
+    if (!self.window) return nil;
 
-    CGFloat h = self.bounds.size.height;
-    if (!isfinite(h) || h < 1) return nil;
-    if (point.y < h * 0.12 || point.y > h * 0.76) return nil;
+    // 换算到窗口坐标，才是和「屏幕」对齐的
+    CGPoint winPt = [self convertPoint:point toView:nil];
+    CGFloat winH = self.window.bounds.size.height;
+    if (isfinite(winH) && winH > 1) {
+        if (winPt.y > winH - 120) return nil;      // 底部：上滑解锁、手电筒/相机
+        if (winPt.y < winH * 0.06) return nil;     // 顶部：下拉通知中心
+    }
 
     if (![self rowAtPoint:point]) return nil;
 

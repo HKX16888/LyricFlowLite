@@ -823,10 +823,18 @@ static void LFCheckInflight(void) {
 }
 
 - (void)lyricListView:(LFLyricListView *)view didSelectLineAtTime:(NSTimeInterval)time {
-    // 点行跳转：先本地对齐（一定生效），再尝试让播放器真的 seek
-    [self rebaseElapsed:time rate:(self.playing ? 1.0 : 0.0)];
-    if (gMRSetElapsedTime) gMRSetElapsedTime(time);
-    [self.overlay updateAtTime:time + self.currentOffset];
+    // 点行跳转：先本地对齐（一定生效），再尝试让播放器真的 seek。
+    //
+    // 这里必须把「每曲偏移」抵掉。显示用的时间是 estimatedElapsed + currentOffset，
+    // 如果直接 seek 到 time，加回偏移就变成 time + currentOffset ——
+    // 设了 -1.5s 的歌，点哪一行都会落到它前面 1.5 秒那一句上，
+    // 表现就是「点的地方和高亮那一行对不上」，而且越往后越明显。
+    // 播放器真正该去的位置是 time - currentOffset。
+    NSTimeInterval target = time - self.currentOffset;
+    if (!isfinite(target) || target < 0) target = 0;
+    [self rebaseElapsed:target rate:(self.playing ? 1.0 : 0.0)];
+    if (gMRSetElapsedTime) gMRSetElapsedTime(target);
+    [self.overlay updateAtTime:time];
 }
 
 - (void)lyricListView:(LFLyricListView *)view didChangeStyleTo:(NSInteger)mode {
