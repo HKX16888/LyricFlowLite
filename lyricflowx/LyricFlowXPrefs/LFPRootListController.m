@@ -1,5 +1,6 @@
 #import <Preferences/PSListController.h>
 #import <Preferences/PSSpecifier.h>
+#import <Preferences/PSTableCell.h>
 #import <notify.h>
 #import "LFPChoiceListView.h"
 
@@ -70,6 +71,7 @@ static NSUserDefaults *LFDefaults(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self applyChoiceLabels];
+    [self refreshVisibleChoiceTitles];
     // 只在「值真的变了」时整表重画一次。
     // 3.6.6 在这里对每个 specifier 调 reloadSpecifier: —— 那是两件事同时踩雷：
     //   ① viewWillAppear 时表格还没建好，reload 一个不存在的行直接抛
@@ -83,6 +85,7 @@ static NSUserDefaults *LFDefaults(void) {
         } @catch (__unused NSException *e) {
             NSLog(@"[LyricFlowX] prefs reload 失败: %@", e);
         }
+        [self refreshVisibleChoiceTitles];
     }
 }
 
@@ -201,7 +204,8 @@ static NSUserDefaults *LFDefaults(void) {
     [d setInteger:value forKey:key];
     [d synchronize];
     notify_post("com.danny.lyricflowx/prefsDidChange");   // 立刻让 SpringBoard 里的 tweak 重排
-    [self applyChoiceLabels];     // 只改文字，重画交给返回时的 viewWillAppear
+    [self applyChoiceLabels];     // 写 name（行标题真正读的那个字段）
+    [self refreshVisibleChoiceTitles];   // 顺手把可见行也改掉，返回时不会是旧值
 }
 
 /// 把「当前选中项」写回按钮标题，回到设置页一眼就能看出选的是什么。
@@ -238,12 +242,37 @@ static NSUserDefaults *LFDefaults(void) {
     if (!all.count) return;
     // 拿一份拷贝再遍历：setProperty 有可能会让 PL 重排自己的数组，
     // 直接对着 all 枚举就是「边枚举边改」，属于崩溃高发区。
+    BOOL changed = NO;
     for (PSSpecifier *s in [all copy]) {
         NSString *label = [self choiceTitleForSpecifier:s];
         if (!label) continue;
-        if (![label isEqualToString:[s propertyForKey:@"label"]]) {
+        // 关键：PSLinkCell 的标题读的是 specifier.name，不是 properties 里的 label。
+        // 之前只写了 @"label"，所以「值改了、行标题不变」——三个选择项全中。
+        if (![label isEqualToString:s.name]) {
+            s.name = label;
             [s setProperty:label forKey:@"label"];
-            _labelsDirty = YES;
+            changed = YES;
+        }
+    }
+    if (changed) _labelsDirty = YES;
+}
+
+/// 直接把当前可见的那几行标题改掉，不等 reloadData。
+/// reloadData 走的是「回收 → 重建 → 读 name」，中间任何一步被系统插队都可能还是旧文字；
+/// 这里多写一次 UILabel，返回设置页那一瞬间就已经是新值了。
+- (void)refreshVisibleChoiceTitles {
+    UITableView *tv = self.table;
+    if (!tv) return;
+    for (UITableViewCell *cell in tv.visibleCells) {
+        if (![cell isKindOfClass:[PSTableCell class]]) continue;
+        PSSpecifier *s = [(PSTableCell *)cell specifier];
+        NSString *label = [self choiceTitleForSpecifier:s];
+        if (!label) continue;
+        @try {
+            UILabel *t = [(PSTableCell *)cell titleLabel];
+            if (t && ![t.text isEqualToString:label]) t.text = label;
+        } @catch (__unused NSException *e) {
+            NSLog(@"[LyricFlowX] prefs 改行标题失败: %@", e);
         }
     }
 }
