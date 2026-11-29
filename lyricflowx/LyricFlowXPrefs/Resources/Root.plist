@@ -127,6 +127,19 @@
 		</dict>
 		<dict>
 			<key>cell</key><string>PSGroupCell</string>
+			<key>label</key><string>⑤ 歌词整体不透明度：100 是完全不透明；往左调整块变淡，锁屏壁纸会透出来。60 左右是常见的「半透明」观感，20 大约只剩轮廓。只影响显示，点击和滚动完全不受影响。</string>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSSliderCell</string>
+			<key>defaults</key><string>com.danny.lyricflowx</string>
+			<key>key</key><string>lyricOpacityPercent</string>
+			<key>default</key><real>100</real>
+			<key>min</key><real>20</real>
+			<key>max</key><real>100</real>
+			<key>showValue</key><true/>
+		</dict>
+		<dict>
+			<key>cell</key><string>PSGroupCell</string>
 			<key>label</key><string>操作：单指左右滑切换排版；上下拖动滚歌词；长按上下拖动调偏移；点某一行跳到该处</string>
 		</dict>
 		<dict>

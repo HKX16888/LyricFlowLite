@@ -52,6 +52,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 免得点封面、进度条也跳歌。不同机型播放器高度不同，所以做成可调。
 @property (nonatomic, readonly) CGFloat touchBottomRatio;
 
+/// 歌词整体不透明度（0.2 ~ 1.0，默认 1.0）。乘在每一行自己的透明度之上，
+/// 用来做「半透明歌词」，让锁屏壁纸透出来。
+@property (nonatomic, readonly) CGFloat lyricOpacity;
+
 /// 歌词主字号（基准 22pt × 倍数）
 @property (nonatomic, readonly) CGFloat fontSize;
 

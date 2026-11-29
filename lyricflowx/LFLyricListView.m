@@ -88,6 +88,9 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic) NSTimeInterval adjustStartOffset;
 @property (nonatomic) BOOL adjusting;
 
+/// 把「整体不透明度」偏好应用到歌词滚动层上
+- (void)applyGlobalOpacity;
+
 @end
 
 @implementation LFLyricListView {
@@ -189,6 +192,20 @@ static const NSInteger kLFMaxRows = 500;
         [self snapToActive];
     }
     [self layoutHUD];
+    [self applyGlobalOpacity];
+}
+
+/// 歌词整体不透明度：乘在每一行自己的 alpha 之上。
+/// UIView 的 alpha 是累积的，所以景深衰减（远处更淡）、当前行高亮都原样保留，
+/// 只是整块再淡一层 —— 「半透明歌词、让壁纸透出来」调的就是这个。
+///
+/// 不能直接改 self.alpha：那是 show / hide 的开关（0 ↔ 1），同时也是 hitTest
+/// 判断「这一层还在不在」的依据，拿它当透明度会顺带把手势和触摸一起关掉。
+- (void)applyGlobalOpacity {
+    CGFloat a = [LFPreferences shared].lyricOpacity;
+    if (!isfinite(a) || a < 0.01) a = 1.0;
+    if (fabs(_scroll.alpha - a) < 0.001) return;
+    _scroll.alpha = a;
 }
 
 - (CGFloat)lastLayoutWidth {
@@ -318,6 +335,7 @@ static const NSInteger kLFMaxRows = 500;
         }
     }
     _link.paused = NO;
+    [self applyGlobalOpacity];
 }
 
 /// 锁屏下拉出来的搜索界面是不是正摆在上面。
@@ -347,6 +365,8 @@ static const NSInteger kLFMaxRows = 500;
     if (self.alpha < 0.9) self.alpha = 1;
     if (_viewport.hidden) _viewport.hidden = NO;
     if (_scroll.hidden) _scroll.hidden = NO;
+
+    [self applyGlobalOpacity];
 
     if (_fadeMask.frame.size.height < 1) _fadeMask.frame = _viewport.bounds;
     if (!_viewport.layer.mask) _viewport.layer.mask = _fadeMask;

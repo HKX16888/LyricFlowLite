@@ -19,6 +19,7 @@ static NSString * const kKeyFontScale          = @"lyricFontScale";
 static NSString * const kKeyVerticalOffset     = @"lyricVerticalOffset";
 static NSString * const kKeyResumeDelay        = @"resumeDelaySeconds";
 static NSString * const kKeyTouchBottom        = @"touchBottomPercent";
+static NSString * const kKeyOpacity            = @"lyricOpacityPercent";
 static NSString * const kKeyOffsets            = @"offsets";
 
 static void _prefsChanged(CFNotificationCenterRef center, void *observer,
@@ -137,6 +138,14 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
     if (v < 0.5) v = 0.5;
     if (v > 15.0) v = 15.0;
     return (NSTimeInterval)v;
+}
+
+- (CGFloat)lyricOpacity {
+    // 同样存整数百分比（20 ~ 100），滑块值标签才不会被截断
+    CGFloat p = [self doubleForKey:kKeyOpacity defaultValue:100];
+    if (p < 20) p = 20;
+    if (p > 100) p = 100;
+    return p / 100.0;
 }
 
 - (CGFloat)touchBottomRatio {
