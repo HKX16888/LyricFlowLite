@@ -34,6 +34,12 @@ static NSUserDefaults *LFDefaults(void) {
 @interface LFPRootListController : PSListController
 @end
 
+/// PSListController 内部有 specifierAtIndexPath:，但不一定写进公开头文件。
+/// 这里补一份声明，避免把它当成未知选择子。
+@interface PSListController (LFSpecificerLookup)
+- (PSSpecifier *)specifierAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
 @implementation LFPRootListController
 
 - (NSArray *)specifiers {
@@ -52,6 +58,33 @@ static NSUserDefaults *LFDefaults(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshChoiceLabels];
+}
+
+/// 兜底：不依赖 PL 的按钮派发，直接在「这一行被选中」时处理。
+/// 之前这三行点了没任何反应，就是因为 action 派发没走到我们的方法；
+/// 选中回调则是 PSListController 一定会调到的。
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *spec = nil;
+    if ([self respondsToSelector:@selector(specifierAtIndexPath:)]) {
+        spec = [self specifierAtIndexPath:indexPath];
+    }
+    NSString *action = [spec propertyForKey:@"action"];
+    if ([action isKindOfClass:[NSString class]]) {
+        if ([action isEqualToString:@"pickDisplayMode"] ||
+            [action isEqualToString:@"pickFontFamily"] ||
+            [action isEqualToString:@"pickFontWeight"]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            if ([action isEqualToString:@"pickDisplayMode"]) {
+                [self pickDisplayMode:spec];
+            } else if ([action isEqualToString:@"pickFontFamily"]) {
+                [self pickFontFamily:spec];
+            } else {
+                [self pickFontWeight:spec];
+            }
+            return;
+        }
+    }
+    [super tableView:tableView didSelectRowAtIndexPath:indexPath];
 }
 
 #pragma mark - 选择项（字体 / 粗细 / 排版）
@@ -95,10 +128,22 @@ static NSUserDefaults *LFDefaults(void) {
     }];
 }
 
+// PL 的 PSButtonCell 派发 action 的方式在不同系统版本上不一致：
+// 有的带 specifier 参数调 `pickFontFamily:`，有的按无参调 `pickFontFamily`，
+// 还有的干脆只走进 didSelectRow 而不碰 action（表现就是「点了一点反应都没有」）。
+// 所以两种签名都实现一遍，再由下面的 didSelectRow 兜底。
+- (void)pickDisplayMode { [self pickDisplayMode:nil]; }
+- (void)pickFontFamily  { [self pickFontFamily:nil]; }
+- (void)pickFontWeight  { [self pickFontWeight:nil]; }
+
 - (void)presentChoicesWithTitle:(NSString *)title
                          titles:(NSArray<NSString *> *)titles
                    currentIndex:(NSInteger)currentIndex
                        onSelect:(void (^)(NSInteger index))onSelect {
+    // action 万一被连发两次（PL + didSelectRow 都触发），别再叠一层选择框
+    if (self.presentedViewController) return;
+    if (!self.view.window) return;
+
     NSIndexPath *sel = self.tableView.indexPathForSelectedRow;
     if (sel) [self.tableView deselectRowAtIndexPath:sel animated:YES];
 
