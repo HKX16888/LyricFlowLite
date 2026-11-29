@@ -624,9 +624,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         self.overlay.delegate = self;
         self.overlay.palette = [LFPalette defaultPalette];
     }
-    // 只要还挂在宿主这一支里就别动：触摸救援时可能把歌词挪到宿主的某个祖先/兄弟层上
-    // （压着我们的透明空壳在别的分支时，同层抬不动），一挂回去就又被压住了。
-    if (![self.overlay isDescendantOfView:self.hostView]) {
+    if (self.overlay.superview != self.hostView) {
         [self.hostView addSubview:self.overlay];
     }
 
