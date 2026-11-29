@@ -2,6 +2,8 @@
 #import "LFLyricRow.h"
 #import "LFPreferences.h"
 #import <dlfcn.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 /// 相机 App 是不是正在跑。锁屏长按相机打开的是独立的 Camera 进程，
 /// 所以「进程在跑」是很硬的证据。它只用来给遮挡判断做二次确认，
@@ -50,6 +52,83 @@ static BOOL LFCameraAppIsRunning(void) {
     cached = found;
     cachedAt = now;
     return found;
+}
+
+#pragma mark - 锁屏「呈现状态」探测（1.4.1 的真正判据）
+
+/// 从 1.4.1 的二进制里反出来的三件套：
+///     NSClassFromString(@"SBCoverSheetPresentationManager")
+///     → sharedInstanceIfExists
+///     → isPresented
+/// 为什么非它不可：锁屏长按相机（控制中心里的相机同理）时，SpringBoard **不会**
+/// dismiss cover sheet 的 ViewController —— 所以 viewWillDisappear 不响、时钟和
+/// 播放器卡片也还「活着」（hidden/alpha 都正常），我们这边所有基于
+/// 「VC 没了 / 卡片没了 / 类名像相机」的判据全都抓不到这一下。
+/// 真正变化的是「呈现状态」：cover sheet 从 presented 翻成 not presented。
+/// 1.4.1 就是靠这一个布尔值活着，所以它没有这个 bug。
+static id LFCoverSheetPresentationManager(void) {
+    static id mgr = nil;
+    static BOOL looked = NO;
+    if (looked) return mgr;
+    looked = YES;
+
+    Class cls = NSClassFromString(@"SBCoverSheetPresentationManager");
+    if (!cls) return nil;
+    SEL ifExists = sel_registerName("sharedInstanceIfExists");
+    SEL shared = sel_registerName("sharedInstance");
+    if ([cls respondsToSelector:ifExists]) {
+        mgr = ((id (*)(id, SEL))objc_msgSend)(cls, ifExists);
+    } else if ([cls respondsToSelector:shared]) {
+        mgr = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+    }
+    return mgr;
+}
+
+/// cover sheet 此刻是不是「正在呈现」。available 回传这个判据能不能用。
+static BOOL LFQueryCoverSheetPresented(BOOL *available) {
+    if (available) *available = NO;
+    id mgr = LFCoverSheetPresentationManager();
+    if (!mgr) return NO;
+
+    SEL isPresented = sel_registerName("isPresented");
+    if ([mgr respondsToSelector:isPresented]) {
+        BOOL v = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, isPresented);
+        if (available) *available = YES;
+        return v;
+    }
+    // 兜底：个别版本把它只暴露成 KVC 可读的属性
+    @try {
+        id v = [mgr valueForKey:@"presented"];
+        if ([v isKindOfClass:[NSNumber class]]) {
+            if (available) *available = YES;
+            return [v boolValue];
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+/// 前台 App 是谁。锁屏正常时是 SpringBoard；长按相机开了相机，就是 com.apple.camera。
+/// 只在「明确等于相机」时才当证据用 —— 拿不到、或者返回别的值，一律不动，绝不误伤歌词。
+static NSString *LFFrontmostBundleID(void) {
+    static Class wsCls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ wsCls = NSClassFromString(@"LSApplicationWorkspace"); });
+    if (!wsCls) return nil;
+
+    SEL def = sel_registerName("defaultWorkspace");
+    if (![wsCls respondsToSelector:def]) return nil;
+    id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, def);
+    if (!ws) return nil;
+
+    SEL fm = sel_registerName("frontmostApplication");
+    if (![ws respondsToSelector:fm]) return nil;
+    id app = ((id (*)(id, SEL))objc_msgSend)(ws, fm);
+    if (!app) return nil;
+
+    SEL bid = sel_registerName("bundleIdentifier");
+    if (![app respondsToSelector:bid]) return nil;
+    id v = ((id (*)(id, SEL))objc_msgSend)(app, bid);
+    return [v isKindOfClass:[NSString class]] ? v : nil;
 }
 
 /// 这一层（或它的祖先，走到 stopAt 为止）有没有实打实的底色？
@@ -183,6 +262,15 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic) NSInteger cardMissTicks;
 /// 上一次量到的播放器卡片（weak）。判断「内容有没有被别的东西盖住」要用它当锚点。
 @property (nonatomic, weak) UIView *playerCardView;
+
+/// 呈现状态探测（见 probeLockScreenAway）。
+/// 校准只做一次（每次 SpringBoard 启动）：校准那次必须读到「正在呈现」，
+/// 读不到就说明这个系统版本的语义不一样，这条判据直接弃用，不硬套。
+@property (nonatomic) BOOL probeCalibrated;
+@property (nonatomic) BOOL probeUsable;
+@property (nonatomic) NSInteger probeAwayTicks;
+@property (nonatomic) BOOL probeAwayNow;
+@property (nonatomic) CFTimeInterval lastProbeAt;
 @property (nonatomic) BOOL resumeScheduled;
 @property (nonatomic, strong) NSTimer *resumeTimer;
 
@@ -208,6 +296,9 @@ static const NSInteger kLFMaxRows = 500;
     BOOL _hpanHorizontal;
     BOOL _hpanFired;
 }
+
+/// 自定义了 setter（要顺带清掉探测状态），把 ivar 显式绑上，避免合成规则带来的差异
+@synthesize lockScreenPresented = _lockScreenPresented;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -420,8 +511,21 @@ static const NSInteger kLFMaxRows = 500;
     [UIView animateWithDuration:0.2 animations:^{ self.alpha = 0; }];
 }
 
+/// 锁屏出现/消失时把探测的连续计数清掉（基线只在 SpringBoard 启动后校准一次）。
+- (void)setLockScreenPresented:(BOOL)presented {
+    if (_lockScreenPresented == presented) return;
+    _lockScreenPresented = presented;
+    _probeAwayTicks = 0;
+    _probeAwayNow = NO;
+    _lastProbeAt = 0;
+}
+
 - (void)show {
     if (!_rows.count) return;
+    // 锁屏被相机顶掉了就别点亮 —— 这条同时挡住切歌、取词回来的路径，
+    // 不然那些路径会绕过 0.5 秒一次的心跳，歌词在相机画面上闪一下。
+    if (!_lockScreenPresented) return;
+    if ([self probeLockScreenAway]) return;
     // 锁屏内容被藏起来了（相机 / 别的全屏界面盖着）就别点亮。
     // 切歌、取词这些路径都会走到 show，只靠 0.5 秒一次的 reassert 拦，
     // 中间会闪一下歌词浮在相机上。
@@ -539,12 +643,62 @@ static BOOL LFClassLooksCamera(NSString *cls) {
     return NO;
 }
 
+#pragma mark - 呈现状态探测
+
+/// 锁屏此刻是不是被「别的全屏界面」顶掉了（锁屏长按相机、控制中心相机就是这种）。
+/// 两个信号，任一成立即算：
+///   ① cover sheet 的呈现状态变了（1.4.1 的判据，见 LFQueryCoverSheetPresented）；
+///   ② 前台 App 明确就是 com.apple.camera。
+/// 必须连续两次（约 1 秒）才认，避开解锁动画、相机启动那一瞬间的抖动。
+- (BOOL)probeLockScreenAway {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (_lastProbeAt > 0 && (now - _lastProbeAt) < 0.4) return _probeAwayNow;
+    _lastProbeAt = now;
+
+    BOOL away = NO;
+
+    NSString *front = LFFrontmostBundleID();
+    BOOL cameraFront = (front.length && [front isEqualToString:@"com.apple.camera"]);
+
+    BOOL available = NO;
+    BOOL presented = LFQueryCoverSheetPresented(&available);
+    if (available) {
+        if (!_probeCalibrated) {
+            // 只在「确定不是相机」的时候校准：第一次读到的 true 才说明
+            // 这个属性就是「锁屏正在呈现」，之后它变 false 才代表锁屏被顶掉。
+            if (!cameraFront) {
+                _probeCalibrated = YES;
+                _probeUsable = presented;
+            }
+        } else if (_probeUsable && !presented) {
+            away = YES;
+        }
+    }
+
+    if (cameraFront) away = YES;    // 相机明确在前台，这条不需要校准
+
+    if (!away) {
+        _probeAwayTicks = 0;
+        _probeAwayNow = NO;
+        return NO;
+    }
+    _probeAwayTicks++;
+    if (_probeAwayTicks < 2) return NO;      // 还差一次，先不动，避免闪一下
+    _probeAwayNow = YES;
+    return YES;
+}
+
 /// 每 0.5 秒被管理器调用一次：把「我应该是可见的」这件事反复推回去。
-/// 锁屏上的 Now Playing 卡片会被系统重建、被别的插件压制、被原版 LyricFlow 的
-/// reassert 定时器顺手压掉，光靠一次性的 show 顶不住 —— 1.4.1 也是靠同一个套路活着。
 - (void)reassertVisibility {
     // 第一道闸：锁屏 VC 自己报了「不在屏上」（解锁、进全屏应用）。
     if (!_lockScreenPresented) {
+        if (_wantVisible) [self hide];
+        return;
+    }
+
+    // 第一道半闸：呈现状态翻了 —— 相机顶掉了锁屏，但 VC 还在、卡片也还在。
+    // 这是 1.4.1 唯一依赖的判据，也是我们之前一直缺的那一条（见文件开头的注释）。
+    if ([self probeLockScreenAway]) {
         if (_wantVisible) [self hide];
         return;
     }
