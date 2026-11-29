@@ -23,21 +23,32 @@ static BOOL LFCameraAppIsRunning(void) {
         listFn = (LFListFn)dlsym(h, "proc_listallpids");
         nameFn = (LFNameFn)dlsym(h, "proc_name");
     });
-    if (!listFn || !nameFn) return NO;
 
-    int cap = listFn(NULL, 0);
-    if (cap <= 0) return NO;
-    cap += 32;
-    pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
-    if (!pids) return NO;
-    int n = listFn(pids, cap * (int)sizeof(pid_t));
+    // 1 秒缓存：这个函数挂在 0.5 秒一次的心跳里，没必要每次都遍历进程表。
+    static BOOL cached = NO;
+    static CFTimeInterval cachedAt = 0;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (cachedAt > 0 && (now - cachedAt) < 1.0) return cached;
+
     BOOL found = NO;
-    for (int i = 0; i < n && !found; i++) {
-        char name[64] = {0};
-        if (nameFn(pids[i], name, sizeof(name)) <= 0) continue;
-        if (strcmp(name, "Camera") == 0) found = YES;
-    }
-    free(pids);
+    do {
+        if (!listFn || !nameFn) break;
+        int cap = listFn(NULL, 0);
+        if (cap <= 0) break;
+        cap += 32;
+        pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
+        if (!pids) break;
+        int n = listFn(pids, cap * (int)sizeof(pid_t));
+        for (int i = 0; i < n && !found; i++) {
+            char name[64] = {0};
+            if (nameFn(pids[i], name, sizeof(name)) <= 0) continue;
+            if (strcmp(name, "Camera") == 0) found = YES;
+        }
+        free(pids);
+    } while (0);
+
+    cached = found;
+    cachedAt = now;
     return found;
 }
 
@@ -1131,6 +1142,26 @@ static BOOL LFEffectivelyVisible(UIView *view) {
 
     UIView *branch = [self hostBranchContainingView:card host:host];
     if (!branch) return NO;
+
+    // 判据 A（只在能确认 Camera 进程在跑时才用，所以不会误杀）：
+    // 内容分支之上、歌词之下多出一个铺满屏幕的层 —— 那就是相机那一层。
+    // 正常情况下这里只会有通知中心/控件容器之类的透明层，而这条被进程检查守着，
+    // 万一它们真的满屏也不会误判。
+    if (LFCameraAppIsRunning()) {
+        NSArray<UIView *> *subs = host.subviews;
+        NSUInteger bIdx = [subs indexOfObject:branch];
+        NSUInteger sIdx = [subs indexOfObject:self];
+        if (bIdx != NSNotFound && sIdx != NSNotFound) {
+            CGSize screen = win.bounds.size;
+            for (NSUInteger i = bIdx + 1; i < sIdx; i++) {
+                UIView *v = subs[i];
+                if (v.hidden || v.alpha < 0.02) continue;
+                CGRect r = [v convertRect:v.bounds toView:win];
+                if (r.size.width >= screen.width * 0.9 &&
+                    r.size.height >= screen.height * 0.9) return YES;
+            }
+        }
+    }
 
     // 判据只有一条：卡片中心点上，最上层命中的视图还属不属于卡片所在的那条分支
     // （host 的哪个直接子视图里）。相机 / 别的全屏界面都是从 host 这一层插进来的，
