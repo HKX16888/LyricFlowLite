@@ -435,10 +435,16 @@ static id LFMakeBlurFilter(CGFloat radius) {
         return;
     }
     if (_sweepLabel.hidden) _sweepLabel.hidden = NO;
-    [self updateSweepMaskFrame];
+    [self updateSweepMaskFrameAnimated:YES];
 }
 
 - (void)updateSweepMaskFrame {
+    [self updateSweepMaskFrameAnimated:NO];
+}
+
+/// 扫光进度是 0.1 秒推一次的，直接设 frame 会一格一格跳（尤其在长句上很明显）。
+/// 这里给遮罩宽度加一段线性补间，10Hz 的输入也能看成连续推进。
+- (void)updateSweepMaskFrameAnimated:(BOOL)animated {
     if (_sweepLabel.hidden) {
         _sweepMask.frame = CGRectZero;
         return;
@@ -452,12 +458,21 @@ static id LFMakeBlurFilter(CGFloat radius) {
         _sweepMask.frame = CGRectZero;
         return;
     }
+    // 只盖住文字本身：居中排版时标签是整行宽、文字两边有空白，
+    // 遮罩若按框宽从左缘长起，前一大段时间里字还没被碰到 —— 看起来就是扫光延迟半拍。
     CGFloat tw = _sweepTextW > 1 ? _sweepTextW : b.size.width;
     if (tw > b.size.width) tw = b.size.width;
     CGFloat tx = MIN(MAX(_sweepTextX, 0.0), MAX(0.0, b.size.width - tw));
 
     [CATransaction begin];
-    [CATransaction setDisableActions:YES];
+    if (animated) {
+        [CATransaction setDisableActions:NO];
+        [CATransaction setAnimationDuration:0.13];
+        [CATransaction setAnimationTimingFunction:
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]];
+    } else {
+        [CATransaction setDisableActions:YES];
+    }
     _sweepMask.frame = CGRectMake(tx, 0, tw * progress, b.size.height);
     [CATransaction commit];
 }
