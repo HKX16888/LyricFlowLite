@@ -44,6 +44,11 @@ static id LFMakeBlurFilter(CGFloat radius) {
     LFPalette *_palette;
     NSInteger _lastDistance;
     BOOL _hasDistance;
+    /// 这一行现在是不是按「当前行」上色（白色高光 + 显示翻译 + 扫光）。
+    /// 和「距离 0」分开记：用户手动翻歌词时，屏幕中心那一行虽然距离是 0（景深最清楚），
+    /// 但它并不是正在唱的那句，不能跟着换成高光样式 —— 否则快速滑动时每换一个中心行，
+    /// 颜色和翻译就闪一下，整块歌词像在乱抖。
+    BOOL _paletteActive;
 
     id _blurFilter;
     CGFloat _appliedRadius;
@@ -222,7 +227,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
     }
     _palette = palette;
 
-    BOOL active = (_lastDistance == 0);
+    BOOL active = _paletteActive;
     BOOL karaoke = active && prefs.karaokeWordSweep && _line.words.count > 1 && _baseText.length > 0;
 
     if (active && !karaoke) {
@@ -295,10 +300,18 @@ static id LFMakeBlurFilter(CGFloat radius) {
                   mode:(NSInteger)mode
                  prefs:(LFPreferences *)prefs
               animated:(BOOL)animated {
-    NSInteger d = labs((long)distance);
-    if (_hasDistance && _lastDistance == d) return;   // 值没变就完全不动，避免每帧重设
+    [self updateDistance:distance mode:mode prefs:prefs animated:animated highlight:YES];
+}
 
-    BOOL activeChanged = (_lastDistance != 0 && d == 0) || (_lastDistance == 0 && d != 0);
+- (void)updateDistance:(NSInteger)distance
+                  mode:(NSInteger)mode
+                 prefs:(LFPreferences *)prefs
+              animated:(BOOL)animated
+             highlight:(BOOL)highlight {
+    NSInteger d = labs((long)distance);
+    BOOL wantActive = (d == 0) && highlight;
+    // 值没变、高光状态也没变就完全不动，避免每帧重设
+    if (_hasDistance && _lastDistance == d && _paletteActive == wantActive) return;
     _lastDistance = d;
     _hasDistance = YES;
 
@@ -306,7 +319,8 @@ static id LFMakeBlurFilter(CGFloat radius) {
     [self distanceValues:d mode:mode scale:&scale alpha:&alpha blur:&blur];
     if (!prefs.depthBlurEnabled) blur = 0;
 
-    if (activeChanged) {
+    if (wantActive != _paletteActive) {
+        _paletteActive = wantActive;
         [self applyPalette:_palette mode:mode prefs:prefs];
     }
 
@@ -435,6 +449,7 @@ static id LFMakeBlurFilter(CGFloat radius) {
         [self applyBlurRadius:0];    // 真的把 CAFilter 放掉，不是只设 0
         _lastDistance = 999;
         _hasDistance = YES;
+        _paletteActive = NO;         // 收起来就不再是高光态，回来时重新判断
     } else {
         _hasDistance = NO;
         _lastDistance = NSNotFound;

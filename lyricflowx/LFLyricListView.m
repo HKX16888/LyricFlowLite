@@ -74,6 +74,7 @@ static const NSInteger kLFMaxRows = 500;
 @property (nonatomic) NSInteger styledAnchor;
 @property (nonatomic) BOOL userScrolling;
 @property (nonatomic) BOOL resumeScheduled;
+@property (nonatomic, strong) NSTimer *resumeTimer;
 
 @property (nonatomic, strong) UIVisualEffectView *hud;
 @property (nonatomic, strong) UILabel *hudLabel;
@@ -169,6 +170,7 @@ static const NSInteger kLFMaxRows = 500;
 
 - (void)dealloc {
     [_link invalidate];
+    [_resumeTimer invalidate];
 }
 
 #pragma mark - 布局
@@ -480,8 +482,12 @@ static const NSInteger kLFMaxRows = 500;
         if (d > 10) d = 10;      // 远处统一用最暗那一档，避免越远越算
         if (d < -10) d = -10;
         BOOL near = labs((long)d) <= 2;
+        // 只有「真正在唱的那一句」才给高光色 / 翻译 / 扫光。
+        // 手动翻歌词时中心行只做景深（缩放+透明），否则快速滑动时每换一个中心行
+        // 就闪一次颜色和翻译，看起来就是「高光歌词乱抖」。
+        BOOL highlight = (i == _activeIndex);
         [row updateDistance:d mode:[self mode] prefs:[LFPreferences shared]
-                  animated:(animated && near)];
+                  animated:(animated && near) highlight:highlight];
     }
     _styledAnchor = anchor;
 }
@@ -577,19 +583,38 @@ static const NSInteger kLFMaxRows = 500;
 
 - (void)cancelResume {
     _resumeScheduled = NO;
+    [_resumeTimer invalidate];
+    _resumeTimer = nil;
 }
 
+/// 停手 4.5 秒后才把控制权还给自动跟随。
+/// 旧版是 2 秒，而且用的是 dispatch_after —— 排进队列就收不回来：
+/// 手指一抬就排了 2 秒的队，惯性还在滑的时候自动跟随就抢回去了，
+/// 甚至用户又开始拖了，那个旧 block 照样把 _userScrolling 清成 NO。
+/// 于是「还没滑完就跳回正在播放那句」。现在改成可取消的定时器，
+/// 而且发现还在拖、还在惯性滚动就先不排，等滚动真的停下来再计时。
 - (void)scheduleResume {
-    if (_resumeScheduled) return;
+    [_resumeTimer invalidate];
+    _resumeTimer = nil;
     _resumeScheduled = YES;
+
+    if (_scroll.isDragging || _scroll.isDecelerating) return;   // 等 didEndDecelerating
+
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    NSTimer *t = [NSTimer timerWithTimeInterval:4.5 repeats:NO block:^(NSTimer *timer) {
         typeof(self) s = weakSelf;
         if (!s) return;
+        s->_resumeTimer = nil;
+        if (s->_scroll.isDragging || s->_scroll.isDecelerating) {
+            [s scheduleResume];        // 又动起来了，重新计时
+            return;
+        }
         s->_resumeScheduled = NO;
         s->_userScrolling = NO;
-    });
+        [s applyActiveIndexAnimated:NO];
+    }];
+    _resumeTimer = t;
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
 }
 
 /// 用户拖动时若突然开始水平移动，把纵向拖动让给左右切样式
@@ -703,6 +728,7 @@ static const NSInteger kLFMaxRows = 500;
         mode = (mode <= 1) ? 3 : mode - 1;
     }
     _userScrolling = NO;
+    [self cancelResume];
     [self.delegate lyricListView:self didChangeStyleTo:mode];
     [self showToast:LFStyleName(mode)];
     [self refreshStyle];

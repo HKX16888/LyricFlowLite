@@ -29,6 +29,15 @@ NS_ASSUME_NONNULL_BEGIN
                  prefs:(LFPreferences *)prefs
               animated:(BOOL)animated;
 
+/// 同上，但由调用方决定这一行要不要按「当前行」上色。
+/// 用户手动翻歌词时，屏幕中心行距离是 0、景深该最清楚，但它并不是正在唱的那句，
+/// highlight 传 NO 就不会闪出高光色和翻译。
+- (void)updateDistance:(NSInteger)distance
+                  mode:(NSInteger)mode
+                 prefs:(LFPreferences *)prefs
+              animated:(BOOL)animated
+             highlight:(BOOL)highlight;
+
 /// 卡拉OK：progress 0~1 为本行已唱比例
 - (void)updateKaraokeProgress:(CGFloat)progress
                        active:(BOOL)active
