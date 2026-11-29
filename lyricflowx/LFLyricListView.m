@@ -73,6 +73,9 @@ static const NSInteger kLFMaxRows = 500;
 /// 上一次做景深排版时用的「中心行」。用户翻歌词时用来判断要不要重排。
 @property (nonatomic) NSInteger styledAnchor;
 @property (nonatomic) BOOL userScrolling;
+/// 自动量出来的「锁屏播放器卡片上边缘」（window 坐标 y，0 = 没量到）。
+/// 详见 refreshPlayerTopY。
+@property (nonatomic) CGFloat playerTopY;
 @property (nonatomic) BOOL resumeScheduled;
 @property (nonatomic, strong) NSTimer *resumeTimer;
 
@@ -357,6 +360,8 @@ static const NSInteger kLFMaxRows = 500;
 /// 锁屏上的 Now Playing 卡片会被系统重建、被别的插件压制、被原版 LyricFlow 的
 /// reassert 定时器顺手压掉，光靠一次性的 show 顶不住 —— 1.4.1 也是靠同一个套路活着。
 - (void)reassertVisibility {
+    // 先量一次播放器在哪 —— 触摸边界要用（见 touchLimitRatio）
+    [self refreshPlayerTopY];
     if (!_rows.count) return;
     if (!self.window) return;      // 已经不在任何窗口里（比如已解锁），别硬拉
     _wantVisible = YES;            // 锁屏在，就该看得见
@@ -680,7 +685,7 @@ static const NSInteger kLFMaxRows = 500;
     if (self.window) {
         CGPoint winPt = [self convertPoint:pt toView:nil];
         CGFloat winH = self.window.bounds.size.height;
-        if (winH > 1 && winPt.y >= winH * [LFPreferences shared].touchBottomRatio) return;
+        if (winH > 1 && winPt.y >= winH * [self touchLimitRatio]) return;
     }
 
     LFLyricRow *row = [self rowAtPoint:pt];
@@ -858,6 +863,74 @@ static const NSInteger kLFMaxRows = 500;
 
 #pragma mark - 触摸穿透
 
+/// 每 0.5 秒量一次「锁屏播放器卡片的上边缘」。
+///
+/// 为什么需要这个：进度条有时候拖不动，是因为触摸边界压到了播放器卡片里。
+/// 只要我们的滚动层收下了这次触摸，UIScrollView 的 pan 就会把拖动抢过去当滚歌词用，
+/// 进度条永远收不到 —— 表现就是「有时候能拖、有时候拖不动」，完全取决于
+/// 当前歌词滚到哪儿（那个高度上有没有行）以及设置里那条百分比线的位置。
+///
+/// 百分比只能猜个大概（不同机型、不同 iOS 版本卡片高度都不同），所以这里直接去宿主视图里
+/// 找 MediaRemoteUI 那套 NowPlaying 视图，取它的顶边，按真实位置让位；
+/// 找不到（类名变了 / 视图还没建好）就退回设置里的滑块值，行为与以前一致。
+- (void)refreshPlayerTopY {
+    UIView *host = self.superview;
+    if (!host || !self.window) { _playerTopY = 0; return; }
+
+    CGFloat winH = self.window.bounds.size.height;
+    CGFloat winW = self.window.bounds.size.width;
+    if (!isfinite(winH) || winH < 200 || !isfinite(winW) || winW < 100) {
+        _playerTopY = 0;
+        return;
+    }
+
+    CGFloat best = 0;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:host];
+    NSInteger guard = 0;
+    while (stack.count && guard++ < 300) {
+        UIView *v = [stack lastObject];
+        [stack removeLastObject];
+        if (v == self) continue;                       // 别把自己量进去
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+
+        if (v.hidden || v.alpha < 0.02 || !v.window) continue;
+
+        NSString *cls = NSStringFromClass([v class]);
+        BOOL looksPlayer =
+            [cls rangeOfString:@"NowPlaying" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [cls rangeOfString:@"MediaControls" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (!looksPlayer) continue;
+
+        CGRect r = [v convertRect:v.bounds toView:nil];   // window 坐标
+        // 只要「卡片级」的视图：全屏背景会把边界压到屏幕顶上，小按钮只能量到卡片内部。
+        if (r.size.height < 90 || r.size.height > winH * 0.6) continue;
+        if (r.size.width < winW * 0.45) continue;
+        if (r.origin.y < winH * 0.35) continue;
+
+        if (best <= 0 || r.origin.y < best) best = r.origin.y;   // 取最靠上的那个顶边
+    }
+    _playerTopY = best;
+}
+
+/// 当前生效的可触下边界（屏幕高度比例）。滑块值与自动量到的位置取更靠上的那个，
+/// 所以用户把滑块调大也不会盖住播放器；调小则更保守，按用户的来。
+- (CGFloat)touchLimitRatio {
+    // 还没量到（刚上锁屏、播放器卡片刚重建）就当场量一次，别等下一个 0.5 秒的周期。
+    // 只在 0 的时候补量，正常情况走 reassertVisibility 里的定时刷新，不会每次触摸都遍历视图树。
+    if (_playerTopY <= 0) [self refreshPlayerTopY];
+
+    CGFloat r = [LFPreferences shared].touchBottomRatio;
+    if (_playerTopY > 0 && self.window) {
+        CGFloat winH = self.window.bounds.size.height;
+        if (isfinite(winH) && winH > 1) {
+            // 再上移 6pt：手指有宽度，压在进度条最上沿时也不该被当成歌词
+            CGFloat autoR = (_playerTopY - 6.0) / winH;
+            if (autoR > 0.25 && autoR < 0.96 && autoR < r) r = autoR;
+        }
+    }
+    return r;
+}
+
 /// 触摸判定分四条：
 /// 1) 必须落在歌词视图自己的可见范围里（这条最要紧，详见 rowAtPoint 的注释）；
 /// 2) 屏幕下边界由设置里的「歌词可摸到哪一行」滑块决定（默认屏幕高度 63%），
@@ -886,7 +959,7 @@ static const NSInteger kLFMaxRows = 500;
     if (isfinite(winH) && winH > 1) {
         // 下边界：滑块设定的比例。以下全是播放器卡片（封面、歌名、进度条、按钮），
         // 只显示、不接触摸，手指会穿透给系统播放器。
-        CGFloat limit = [LFPreferences shared].touchBottomRatio;
+        CGFloat limit = [self touchLimitRatio];
         if (winPt.y >= winH * limit) return nil;
         if (winPt.y > winH - 120) return nil;      // 底部：上滑解锁、手电筒/相机
         if (winPt.y < winH * 0.06) return nil;     // 顶部：下拉通知中心
