@@ -41,7 +41,16 @@ static const NSUInteger kLFMaxTextLength = 160;
 
     NSMutableArray<LFLyricLine *> *out = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    // 空行（只有空白/全角空格/零宽字符）会占掉一整行高度，
+    // 滚起来就是歌词中间凭空裂开一道缝，而且它也没法点、不该出现在列表里。
+    NSMutableCharacterSet *blankSet = [[NSCharacterSet whitespaceAndNewlineCharacterSet] mutableCopy];
+    [blankSet addCharactersInString:@"\u3000\u200B\u200C\u200D\uFEFF"];
+
     for (LFLyricLine *ly in track.lines) {
+        if (!ly.text.length) continue;
+        NSString *stripped = [ly.text stringByTrimmingCharactersInSet:blankSet];
+        if (!stripped.length) continue;                 // 整行都是空白 —— 直接丢掉
+        ly.text = stripped;                             // 顺手去掉首尾空白，扫光起点才对得上第一个字
         if (ly.text.length > kLFMaxTextLength) {
             ly.text = [ly.text substringToIndex:kLFMaxTextLength];
         }

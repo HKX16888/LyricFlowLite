@@ -348,18 +348,53 @@ static id LFMakeBlurFilter(CGFloat radius) {
     _translationLabel.alpha = 0.82;
     _translationLabel.hidden = !(active && prefs.showTranslation && _transText.length > 0);
 
-    for (UILabel *l in @[_baseLabel, _sweepLabel, _translationLabel]) {
-        l.layer.shadowColor = palette.glowColor.CGColor;
-        l.layer.shadowOffset = CGSizeMake(0, 0.5);
-        l.layer.shadowRadius = 3.5;
-        l.layer.shadowOpacity = 0.9;
-        l.layer.masksToBounds = NO;
+    // —— 发光 ——
+    // 1.4.1 的当前行是「亮起来」的：字的外面一圈同色柔光，像发光字；
+    // 我们之前所有行只打了一圈黑色投影（那是为了压住浅色壁纸），所以白字就是实心白，
+    // 放在深色背景上显得又平又硬。现在分三种情况：
+    //   · 当前行（无扫光）：自身颜色的柔光，radius 8
+    //   · 当前行（卡拉OK）：由扫光层负责发光；底层暗字只留一点点黑边保证可读
+    //   · 其它行：还是原来的淡黑投影
+    UIColor *softGlow = [palette.activeColor colorWithAlphaComponent:0.90];
+    UIColor *darkShadow = palette.glowColor;
+
+    _baseLabel.layer.masksToBounds = NO;
+    _sweepLabel.layer.masksToBounds = NO;
+    _translationLabel.layer.masksToBounds = NO;
+
+    if (karaoke) {
+        // 底层也带一点同样的光：整句因此有一圈连续的光晕，
+        // 扫光层被自己的遮罩在边界上切一刀时，不会露出一条「断掉」的黑缝，
+        // 只是唱到的地方更亮一点。
+        _baseLabel.layer.shadowColor = softGlow.CGColor;
+        _baseLabel.layer.shadowOffset = CGSizeZero;
+        _baseLabel.layer.shadowRadius = 8.0;
+        _baseLabel.layer.shadowOpacity = 0.55;
+
+        _sweepLabel.layer.shadowColor = softGlow.CGColor;
+        _sweepLabel.layer.shadowOffset = CGSizeZero;
+        _sweepLabel.layer.shadowRadius = 8.0;
+        _sweepLabel.layer.shadowOpacity = 0.95;
+    } else if (active) {
+        _baseLabel.layer.shadowColor = softGlow.CGColor;
+        _baseLabel.layer.shadowOffset = CGSizeZero;
+        _baseLabel.layer.shadowRadius = 8.0;
+        _baseLabel.layer.shadowOpacity = 0.95;
+
+        _sweepLabel.layer.shadowOpacity = 0.0;
+    } else {
+        _baseLabel.layer.shadowColor = darkShadow.CGColor;
+        _baseLabel.layer.shadowOffset = CGSizeMake(0, 0.5);
+        _baseLabel.layer.shadowRadius = 3.5;
+        _baseLabel.layer.shadowOpacity = 0.85;
+
+        _sweepLabel.layer.shadowOpacity = 0.0;
     }
-    // 扫光层不画自己的发光：它被矩形遮罩一块块揭开，发光也会被同一条边切一刀，
-    // 边缘就出现一条会移动的亮直缝（这就是「扫光很怪」的来源之一）。
-    // 发光交给下面那层整行文字去做 —— 位置字形完全一样，看起来光是连续的，
-    // 遮罩只负责把笔画从 55% 提亮到 100%。
-    _sweepLabel.layer.shadowOpacity = 0.0;
+
+    _translationLabel.layer.shadowColor = darkShadow.CGColor;
+    _translationLabel.layer.shadowOffset = CGSizeMake(0, 0.5);
+    _translationLabel.layer.shadowRadius = 3.0;
+    _translationLabel.layer.shadowOpacity = 0.8;
 
     [self updateSweepMaskFrame];
 }

@@ -196,8 +196,11 @@ static NSUserDefaults *LFDefaults(void) {
             continue;
         }
 
-        if ([label isEqualToString:[s propertyForKey:@"label"]]) continue;
-        [s setProperty:label forKey:@"label"];
+        if (![label isEqualToString:[s propertyForKey:@"label"]]) {
+            [s setProperty:label forKey:@"label"];
+        }
+        // 无条件重画这一行：从二级选择页返回时，单元格还是之前缓存好的，
+        // 只在「文字变了」时才 reload 的话，回到这一页就还是旧标题（选了字体制但外面不跟着变）。
         [self reloadSpecifier:s];
     }
 }
