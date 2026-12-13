@@ -114,9 +114,14 @@ static NSUserDefaults *LFDefaults(void) {
                 [self pickDisplayMode:spec];
             } else if ([action isEqualToString:@"pickFontFamily"]) {
                 [self pickFontFamily:spec];
-            } else {
+            } else if ([action isEqualToString:@"pickFontWeight"]) {
                 [self pickFontWeight:spec];
             }
+            return;
+        }
+        if ([action isEqualToString:@"clearLyricCache"]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            [self clearLyricCache];
             return;
         }
     }
@@ -275,6 +280,33 @@ static NSUserDefaults *LFDefaults(void) {
             NSLog(@"[LyricFlowX] prefs 改行标题失败: %@", e);
         }
     }
+}
+
+/// 清除本地歌词缓存。
+/// 目录交给 SpringBoard 里的取词器写，设置进程只负责删文件 + 广播；
+/// 内存里那份 NSCache 由 tweak 那边收到通知后自己清。
+- (void)clearLyricCache {
+    NSString *dir = @"/var/mobile/Library/Caches/LyricFlowLite";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:NULL];
+    NSUInteger n = 0;
+    for (NSString *name in names) {
+        if ([fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:NULL]) n++;
+    }
+    notify_post("com.danny.lyricflowx/clearCache");
+
+    NSString *text = [NSString stringWithFormat:
+        @"已清除 %lu 个本地歌词缓存文件。\n\n下次切歌或开始播放时会重新匹配最新歌词；"
+        @"已经缓存过的歌也会重新取一次。\n\n如果某首歌一直匹配错，先在「播放器适配」里"
+        @"打开「优先使用播放器上报的歌词行」，让插件直接用播放器报上来的那句歌词，"
+        @"不依赖歌词库。", (unsigned long)n];
+    UINavigationController *nav = self.navigationController;
+    if (!nav) return;
+    LFPInfoController *info = [[LFPInfoController alloc] initWithTitle:@"清除歌词缓存"
+                                                                 text:text
+                                                           clearTitle:nil
+                                                              onClear:nil];
+    [nav pushViewController:info animated:YES];
 }
 
 /// 崩溃现场（黑匣子）。插件在关键阶段都会往 .lfx_trace.log 追加一行，

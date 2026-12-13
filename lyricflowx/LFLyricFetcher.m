@@ -27,6 +27,10 @@
     return self;
 }
 
+- (void)clearMemoryCache {
+    [_memoryCache removeAllObjects];
+}
+
 #pragma mark - 繁简转换
 
 + (NSString *)simplifiedString:(NSString *)string {

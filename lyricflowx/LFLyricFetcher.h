@@ -22,6 +22,9 @@ typedef void (^LFLyricFetchCompletion)(LFLyricTrack * _Nullable track, NSError *
 /// 判断字符串是否含繁体字
 + (BOOL)containsTraditionalChinese:(NSString *)string;
 
+/// 清掉内存里的歌词缓存（设置里「清除歌词缓存」用；磁盘那份由设置进程删）
+- (void)clearMemoryCache;
+
 @end
 
 NS_ASSUME_NONNULL_END

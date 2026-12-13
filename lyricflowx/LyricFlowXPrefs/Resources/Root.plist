@@ -6,6 +6,12 @@
 	<array>
 		<dict>
 			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>外观与显示模式</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>default</key>
 			<true/>
@@ -14,7 +20,7 @@
 			<key>key</key>
 			<string>enabled</string>
 			<key>label</key>
-			<string>启用锁屏歌词</string>
+			<string>启用 LyricFlowX 锁屏歌词</string>
 		</dict>
 		<dict>
 			<key>action</key>
@@ -22,7 +28,7 @@
 			<key>cell</key>
 			<string>PSLinkCell</string>
 			<key>label</key>
-			<string>歌词排版：居中景深模糊歌词</string>
+			<string>歌词排版</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -34,7 +40,7 @@
 			<key>key</key>
 			<string>followArtworkColor</string>
 			<key>label</key>
-			<string>歌词颜色跟随封面取色（关闭=一律纯白）</string>
+			<string>歌词颜色跟随封面取色</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -46,7 +52,7 @@
 			<key>key</key>
 			<string>depthBlurEnabled</string>
 			<key>label</key>
-			<string>非当前行高斯景深模糊</string>
+			<string>非当前行景深模糊</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -58,7 +64,35 @@
 			<key>key</key>
 			<string>karaokeWordSweep</string>
 			<key>label</key>
-			<string>卡拉 OK 逐字扫光效果</string>
+			<string>卡拉 OK 逐字扫光</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>四种排版，单指左右轻扫歌词区即可切换；点任意一行跳到那一句。「居中景深」当前行放大、上下渐隐；「左对齐卡拉 OK」逐字扫光，长句和双语最好看；「ColorFlow」跟随封面色调的柔和渐变。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>歌词排版与交互</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>pickFontFamily</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>label</key>
+			<string>歌词字体</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>pickFontWeight</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>label</key>
+			<string>字体粗细</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -94,7 +128,7 @@
 			<key>key</key>
 			<string>tapLineToSeek</string>
 			<key>label</key>
-			<string>点击任意歌词行跳转进度</string>
+			<string>点击歌词行跳转进度</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -106,41 +140,19 @@
 			<key>key</key>
 			<string>longPressOffsetEnabled</string>
 			<key>label</key>
-			<string>长按上下拖动调歌词偏移</string>
+			<string>长按拖动调时间轴偏移</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>字体五款、粗细五档：中文字体自带的字重有限（苹方最粗只到半粗、楷体只有常规和粗），选不到时会自动退到最近一档，不会悄悄换回系统字体。长按歌词区上下拖动可微调单曲时间轴。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>① 歌词字体：点开选一款系统自带字体。SF Pro 是系统默认，最中性；苹方最百搭；宋体、楷体偏文艺，适合慢歌；圆体更轻快。改完立刻生效，不用注销。</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>pickFontFamily</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>label</key>
-			<string>歌词字体：系统 SF Pro</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>② 字体粗细：细 → 粗共 5 档。中文字体每款自带的字重有限（苹方最粗只到半粗、楷体只有常规和粗），选不到对应档时会自动退到最接近的一档，不会悄悄换回系统字体。</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>pickFontWeight</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>label</key>
-			<string>字体粗细：半粗 Semibold</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>③ 歌词字号：往右字更大，往左更小。1.0 是标准大小；特别长的句子会自动缩小以免超出屏幕。</string>
+			<string>尺寸与位置</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -151,40 +163,14 @@
 			<string>com.danny.lyricflowx</string>
 			<key>key</key>
 			<string>lyricFontScale</string>
+			<key>label</key>
+			<string>歌词字号缩放 (0.8 ~ 1.4)</string>
 			<key>max</key>
 			<real>1.4</real>
 			<key>min</key>
 			<real>0.8</real>
 			<key>showValue</key>
 			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>④ 歌词整体上下位置：往左整块往上挪，往右往下挪（-160 ~ +160 点，中间是默认）。想让正在唱的那一行停在更靠上的地方，就往左拉。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>0.0</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>lyricVerticalOffset</string>
-			<key>max</key>
-			<real>160.0</real>
-			<key>min</key>
-			<real>-160.0</real>
-			<key>showValue</key>
-			<false/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>⑤ 歌词行距：正数=行与行之间更松，负数=更紧。默认 0；觉得挤在一起就往右，觉得一屏放的太少就往左（-10 ~ 20）。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -195,6 +181,8 @@
 			<string>com.danny.lyricflowx</string>
 			<key>key</key>
 			<string>lyricLineSpacing</string>
+			<key>label</key>
+			<string>歌词行距 (-10 ~ +20)</string>
 			<key>max</key>
 			<real>20.0</real>
 			<key>min</key>
@@ -204,9 +192,21 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>0.0</real>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>lyricVerticalOffset</string>
 			<key>label</key>
-			<string>⑥ 歌词整体不透明度：100 是完全不透明；往左调整块变淡，锁屏壁纸会透出来。60 左右是常见的「半透明」观感，20 大约只剩轮廓。只影响显示，点击和滚动完全不受影响。</string>
+			<string>歌词整体位置 (-160 ~ +160)</string>
+			<key>max</key>
+			<real>160.0</real>
+			<key>min</key>
+			<real>-160.0</real>
+			<key>showValue</key>
+			<false/>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -217,6 +217,8 @@
 			<string>com.danny.lyricflowx</string>
 			<key>key</key>
 			<string>lyricOpacityPercent</string>
+			<key>label</key>
+			<string>歌词不透明度 (20 ~ 100)</string>
 			<key>max</key>
 			<real>100.0</real>
 			<key>min</key>
@@ -227,30 +229,14 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>⑦ 滑动后恢复跟随：你停手之后过几秒，歌词才自动跳回正在播放的那一句。调大=能多停留一会儿，调小=更快追上进度（1 ~ 10 秒）。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>4.5</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>resumeDelaySeconds</string>
-			<key>max</key>
-			<real>10.0</real>
-			<key>min</key>
-			<real>1.0</real>
-			<key>showValue</key>
-			<true/>
+			<key>footerText</key>
+			<string>字号 1.0 为标准；行距正数更松、负数更紧；整体位置负值上移、正值下移。不透明度调到 60 左右就是常见的半透明观感，只影响显示，点击和滚动都不受影响。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>⑧ 歌词能摸到多低：插件会自动量出播放器卡片的上边缘，触摸区默认就卡在那里，调多大都不会盖住进度条。这个滑块只用来「更保守」——往小调，歌词可触区更靠上；往大调最多回到播放器边缘。默认 63。</string>
+			<string>触摸与跟随</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -261,6 +247,8 @@
 			<string>com.danny.lyricflowx</string>
 			<key>key</key>
 			<string>touchBottomPercent</string>
+			<key>label</key>
+			<string>歌词能摸到多低 (45 ~ 75)</string>
 			<key>max</key>
 			<real>75.0</real>
 			<key>min</key>
@@ -270,15 +258,57 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>4.5</real>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>resumeDelaySeconds</string>
 			<key>label</key>
-			<string>操作：单指左右滑切换排版；上下拖动滚歌词；长按上下拖动调偏移；点某一行跳到该处</string>
+			<string>滑动后恢复跟随 (1 ~ 10 秒)</string>
+			<key>max</key>
+			<real>10.0</real>
+			<key>min</key>
+			<real>1.0</real>
+			<key>showValue</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>歌词会自动量出播放器卡片的上边缘，触摸区默认卡在那里，点封面、进度条不会误跳歌。手动滑动后要等几秒才恢复跟随，调大可以多看一会儿。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>崩溃现场：插件会把「切歌 / 取词 / 铺行 / 首次刷新」一步步记下来并立刻写盘。真崩过的话，最后一行就停在出问题的那一步 —— 点下面打开，截图发给开发者即可定位。</string>
+			<string>播放器适配</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>preferPlayerLyricLines</string>
+			<key>label</key>
+			<string>优先使用播放器上报的歌词行</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>网易云、QQ 音乐这类 App 接入系统播放器后，会把「当前这一句」写进本该显示歌名的位置并轮流变化。开启后按它上报的行直接对齐进度；完全对不上现成歌词时，用这些行自建时间轴，不再联网搜错歌。Apple Music 等正常上报歌名的播放器不受影响。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>诊断与缓存</string>
 		</dict>
 		<dict>
 			<key>action</key>
@@ -286,7 +316,21 @@
 			<key>cell</key>
 			<string>PSLinkCell</string>
 			<key>label</key>
-			<string>查看上次崩溃现场（黑匣子）</string>
+			<string>查看上次崩溃现场</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>clearLyricCache</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>label</key>
+			<string>清除歌词缓存</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>黑匣子会把「切歌 / 取词 / 铺行 / 首次刷新」一步步记下来并立刻写盘；真崩过的话最后一行就停在出问题那一步，点开截图即可定位。清除缓存后下次切歌会重新匹配最新歌词。</string>
 		</dict>
 	</array>
 	<key>title</key>

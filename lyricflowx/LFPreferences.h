@@ -39,6 +39,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 歌词颜色跟随封面取色（关闭 = 一律纯白）
 @property (nonatomic, readonly) BOOL followArtworkColor;
 
+/// 优先使用播放器上报的歌词行。
+/// 网易云 / QQ 音乐这类国产 App 接入系统播放器后，常常把「当前这一句歌词」
+/// 写进 Now Playing 的标题里循环变化。开启时把它当作「当前行」来对齐，
+/// 拿不到现成歌词时还会用这些行自己搭一条时间轴（不走网络）。
+@property (nonatomic, readonly) BOOL preferPlayerLyricLines;
+
 /// 字号倍数（0.8 ~ 1.4）
 @property (nonatomic, readonly) CGFloat lyricFontScale;
 
