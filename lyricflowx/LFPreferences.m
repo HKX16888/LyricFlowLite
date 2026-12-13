@@ -15,7 +15,6 @@ static NSString * const kKeyDuetRightAlign     = @"duetRightAlign";
 static NSString * const kKeyTapLineToSeek      = @"tapLineToSeek";
 static NSString * const kKeyLongPressOffset    = @"longPressOffsetEnabled";
 static NSString * const kKeyFollowArtworkColor = @"followArtworkColor";
-static NSString * const kKeyPreferPlayerLines = @"preferPlayerLyricLines";
 static NSString * const kKeyFontScale          = @"lyricFontScale";
 static NSString * const kKeyVerticalOffset     = @"lyricVerticalOffset";
 static NSString * const kKeyResumeDelay        = @"resumeDelaySeconds";
@@ -115,7 +114,6 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
 - (BOOL)showTranslation       { return [self boolForKey:kKeyShowTranslation defaultValue:YES]; }
 - (BOOL)duetRightAlign        { return [self boolForKey:kKeyDuetRightAlign defaultValue:YES]; }
 - (BOOL)tapLineToSeek         { return [self boolForKey:kKeyTapLineToSeek defaultValue:YES]; }
-- (BOOL)preferPlayerLyricLines { return [self boolForKey:kKeyPreferPlayerLines defaultValue:YES]; }
 - (BOOL)longPressOffsetEnabled{ return [self boolForKey:kKeyLongPressOffset defaultValue:YES]; }
 // 默认关闭：早先「歌词颜色随机」就是这里一直默认开、按封面最鲜艳像素取色
 - (BOOL)followArtworkColor    { return [self boolForKey:kKeyFollowArtworkColor defaultValue:NO]; }

@@ -3,11 +3,19 @@
 #import <Preferences/PSTableCell.h>
 #import <notify.h>
 #import "LFPChoiceListView.h"
+#import "LFPRefCell.h"
 
 static NSString * const kLFDomain = @"com.danny.lyricflowx";
 
+#pragma mark - 选项文案
+
 static NSArray<NSString *> *LFDisplayModeTitles(void) {
     return @[@"居中景深模糊歌词", @"左对齐卡拉OK逐字+双语", @"ColorFlow 封面自适应"];
+}
+
+/// 设置行右侧那列只放得下几个字，单独给一套短名字
+static NSArray<NSString *> *LFDisplayModeShortTitles(void) {
+    return @[@"居中景深", @"左对齐卡拉OK", @"ColorFlow"];
 }
 
 static NSArray<NSString *> *LFFontFamilyTitles(void) {
@@ -15,8 +23,16 @@ static NSArray<NSString *> *LFFontFamilyTitles(void) {
     return @[@"系统 SF Pro", @"苹方 PingFang", @"宋体 Songti", @"楷体 Kaiti", @"圆体 Yuanti"];
 }
 
+static NSArray<NSString *> *LFFontFamilyShortTitles(void) {
+    return @[@"SF Pro", @"苹方", @"宋体", @"楷体", @"圆体"];
+}
+
 static NSArray<NSString *> *LFFontWeightTitles(void) {
     return @[@"细 Light", @"常规 Regular", @"中等 Medium", @"半粗 Semibold", @"粗 Bold"];
+}
+
+static NSArray<NSString *> *LFFontWeightShortTitles(void) {
+    return @[@"细", @"常规", @"中等", @"半粗", @"粗"];
 }
 
 static NSArray<NSNumber *> *LFFontWeightValues(void) {
@@ -33,6 +49,16 @@ static NSUserDefaults *LFDefaults(void) {
     return d;
 }
 
+static NSString *LFStringFor(id s) {
+    return [s isKindOfClass:[NSString class]] ? (NSString *)s : nil;
+}
+
+static CGFloat LFFloatFor(id v, CGFloat fallback) {
+    return [v isKindOfClass:[NSNumber class]] ? (CGFloat)[(NSNumber *)v doubleValue] : fallback;
+}
+
+#pragma mark - 控制器
+
 @interface LFPRootListController : PSListController
 @end
 
@@ -42,86 +68,290 @@ static NSUserDefaults *LFDefaults(void) {
 - (PSSpecifier *)specifierAtIndexPath:(NSIndexPath *)indexPath;
 @end
 
-@implementation LFPRootListController {
-    BOOL _labelsDirty;
+@implementation LFPRootListController
+
+#pragma mark - 生命周期
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    // 顶栏标题跟 danny 那套面板一致，用插件名本身，不再重复「锁屏歌词」
+    self.title = @"LyricFlowX";
+    [self lf_installDoneButton];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self lf_installDoneButton];
+    [self lf_layoutHeaderView];
+    // 从「歌词排版 / 字体 / 粗细」选完回来，只改可见行的右侧数值，不 reloadData。
+    // 3.6.6 在这里对每个 specifier 调 reloadSpecifier: —— viewWillAppear 时表格还没
+    // 建好，reload 一个不存在的行会直接抛 NSInternalInconsistencyException，表现就是
+    // 「点进设置就闪退」。改文字不碰行结构，安全。
+    [self lf_refreshVisibleValues];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self lf_layoutHeaderView];
 }
 
 - (NSArray *)specifiers {
     if (!_specifiers) {
+        // 行内容全部来自 Root.plist，这里只负责怎么画（见下面 cellForRow）
         _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
-        // 载入后立刻把「当前值」写进 label —— 单元格是后面才创建的，
-        // 第一次画出来就已经是新值，不需要 reload，也不会闪。
-        // 包一层 @try：这一步出任何问题都不该让整个设置面板打不开。
-        @try {
-            [self applyChoiceLabels];
-            _labelsDirty = NO;
-        } @catch (__unused NSException *e) {
-            NSLog(@"[LyricFlowX] prefs 初始化标题失败: %@", e);
-        }
     }
     return _specifiers;
 }
 
-// 设置变化后通过 Darwin 通知 SpringBoard 里的 tweak
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     [super setPreferenceValue:value specifier:specifier];
     notify_post("com.danny.lyricflowx/prefsDidChange");
 }
 
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self applyChoiceLabels];
-    [self refreshVisibleChoiceTitles];
-    // 只在「值真的变了」时整表重画一次。
-    // 3.6.6 在这里对每个 specifier 调 reloadSpecifier: —— 那是两件事同时踩雷：
-    //   ① viewWillAppear 时表格还没建好，reload 一个不存在的行直接抛
-    //      NSInternalInconsistencyException；
-    //   ② 在遍历 [self specifiers] 的过程中让它重排，属于边枚举边改数组。
-    // 结果就是「点进设置就闪退」。整表 reloadData 没有这两个问题。
-    if (_labelsDirty) {
-        _labelsDirty = NO;
-        @try {
-            if (self.isViewLoaded && self.table) [self.table reloadData];
-        } @catch (__unused NSException *e) {
-            NSLog(@"[LyricFlowX] prefs reload 失败: %@", e);
-        }
-        [self refreshVisibleChoiceTitles];
+#pragma mark - 顶部标题（插件名 / 版本 / 版权）
+
+/// danny 的面板在列表最上面压了一块大字标题。PSListController 的表格就是普通
+/// UITableView，直接把 tableHeaderView 塞进去即可，不用动 specifier。
+- (void)lf_layoutHeaderView {
+    UITableView *tv = self.table;
+    if (!tv) return;
+    CGFloat width = tv.bounds.size.width;
+    if (width <= 0.0) return;
+
+    UIView *header = tv.tableHeaderView;
+    if (header && fabs(header.frame.size.width - width) < 0.5) return;
+
+    const CGFloat height = 126.0;
+    UIView *view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, height)];
+    view.backgroundColor = [UIColor clearColor];
+
+    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(20.0, 2.0, width - 40.0, 41.0)];
+    name.font = [UIFont systemFontOfSize:34.0 weight:UIFontWeightBold];
+    name.textColor = [UIColor labelColor];
+    name.text = @"LyricFlowX";
+    [view addSubview:name];
+
+    UILabel *version = [[UILabel alloc] initWithFrame:CGRectMake(20.0, 46.0, width - 40.0, 20.0)];
+    version.font = [UIFont systemFontOfSize:15.0];
+    version.textColor = [UIColor secondaryLabelColor];
+    version.text = [self lf_versionString];
+    [view addSubview:version];
+
+    UILabel *copyright = [[UILabel alloc] initWithFrame:CGRectMake(20.0, 68.0, width - 40.0, 18.0)];
+    copyright.font = [UIFont systemFontOfSize:13.0];
+    copyright.textColor = [UIColor tertiaryLabelColor];
+    copyright.text = @"2026 © 忘記也可以.";
+    [view addSubview:copyright];
+
+    tv.tableHeaderView = view;
+}
+
+- (NSString *)lf_versionString {
+    NSString *v = [[NSBundle bundleForClass:[self class]] objectForKey:@"CFBundleShortVersionString"];
+    if (![v isKindOfClass:[NSString class]] || !v.length) v = @"3.6.22";
+    return [NSString stringWithFormat:@"v%@", v];
+}
+
+/// 右上角的 ✓：跟 danny 一样，点一下退回上一页。
+/// 只在自己没有右侧按钮时才装，别把系统 / PL 自己的按钮顶掉。
+- (void)lf_installDoneButton {
+    if (!self.navigationController) return;
+    if (self.navigationItem.rightBarButtonItem) return;
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setImage:[UIImage systemImageNamed:@"checkmark.circle.fill"] forState:UIControlStateNormal];
+    button.tintColor = [UIColor labelColor];
+    button.frame = CGRectMake(0.0, 0.0, 30.0, 30.0);
+    [button addTarget:self action:@selector(lf_doneTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:button];
+}
+
+- (void)lf_doneTapped {
+    UINavigationController *nav = self.navigationController;
+    if (nav.viewControllers.count > 1) {
+        [nav popViewControllerAnimated:YES];
+    } else if (nav) {
+        [nav dismissViewControllerAnimated:YES completion:nil];
     }
 }
 
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    // 兜底再算一次（不重画）：某些系统版本上 viewWillAppear 时 plist 还没展开，
-    // 值算不出来，下一帧补上。这里绝不 reload，避免又踩上面的坑。
-    [self applyChoiceLabels];
-}
+#pragma mark - 表格
 
-/// 兜底：不依赖 PL 的按钮派发，直接在「这一行被选中」时处理。
-/// 之前这三行点了没任何反应，就是因为 action 派发没走到我们的方法；
-/// 选中回调则是 PSListController 一定会调到的。
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    PSSpecifier *spec = nil;
+- (PSSpecifier *)lf_specifierAtIndexPath:(NSIndexPath *)indexPath {
     if ([self respondsToSelector:@selector(specifierAtIndexPath:)]) {
-        spec = [self specifierAtIndexPath:indexPath];
-    }
-    NSString *action = [spec propertyForKey:@"action"];
-    if ([action isKindOfClass:[NSString class]]) {
-        if ([action isEqualToString:@"pickDisplayMode"] ||
-            [action isEqualToString:@"pickFontFamily"] ||
-            [action isEqualToString:@"pickFontWeight"]) {
-            [tableView deselectRowAtIndexPath:indexPath animated:YES];
-            if ([action isEqualToString:@"pickDisplayMode"]) {
-                [self pickDisplayMode:spec];
-            } else if ([action isEqualToString:@"pickFontFamily"]) {
-                [self pickFontFamily:spec];
-            } else if ([action isEqualToString:@"pickFontWeight"]) {
-                [self pickFontWeight:spec];
-            }
-            return;
+        @try {
+            return [self specifierAtIndexPath:indexPath];
+        } @catch (__unused NSException *e) {
+            return nil;
         }
-        if ([action isEqualToString:@"clearLyricCache"]) {
+    }
+    return nil;
+}
+
+- (LFPRefCellKind)lf_kindFromName:(NSString *)name {
+    if ([name isEqualToString:@"switch"]) return LFPRefCellKindSwitch;
+    if ([name isEqualToString:@"slider"]) return LFPRefCellKindSlider;
+    if ([name isEqualToString:@"button"]) return LFPRefCellKindButton;
+    return LFPRefCellKindLink;
+}
+
+- (NSString *)lf_cellKindName:(PSSpecifier *)spec {
+    NSString *kind = LFStringFor([spec propertyForKey:@"lfKind"]);
+    return kind.length ? kind : nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *spec = [self lf_specifierAtIndexPath:indexPath];
+    NSString *kindName = spec ? [self lf_cellKindName:spec] : nil;
+    if (!kindName) {
+        // 分组标题这类行没有自己的 lfKind，交回 PSListController 按老规矩画
+        return [super tableView:tableView cellForRowAtIndexPath:indexPath];
+    }
+
+    LFPRefCellKind kind = [self lf_kindFromName:kindName];
+    NSString *subtitle = LFStringFor([spec propertyForKey:@"lfSubtitle"]);
+    NSString *format = LFStringFor([spec propertyForKey:@"lfFormat"]);
+    id value = nil;
+    if (kind == LFPRefCellKindSwitch || kind == LFPRefCellKindSlider) {
+        value = [self lf_valueForSpecifier:spec];
+    }
+
+    LFPRefCell *cell = [[LFPRefCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.specifier = spec;
+    [cell configureKind:kind
+                  title:spec.name
+               subtitle:subtitle
+              valueText:[self lf_valueTextForSpecifier:spec]
+                  value:value
+                    min:LFFloatFor([spec propertyForKey:@"min"], 0.0)
+                    max:LFFloatFor([spec propertyForKey:@"max"], 1.0)
+                 format:format];
+
+    __weak typeof(self) weakSelf = self;
+    if (kind == LFPRefCellKindSwitch) {
+        cell.onSwitchToggle = ^(BOOL on) {
+            [weakSelf lf_writeValue:@(on) specifier:spec];
+        };
+    } else if (kind == LFPRefCellKindSlider) {
+        cell.onSliderCommit = ^(CGFloat v) {
+            [weakSelf lf_writeValue:@(v) specifier:spec];
+        };
+    }
+    return cell;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *spec = [self lf_specifierAtIndexPath:indexPath];
+    NSString *kindName = spec ? [self lf_cellKindName:spec] : nil;
+    if (!kindName) return 50.0;
+
+    NSString *subtitle = LFStringFor([spec propertyForKey:@"lfSubtitle"]);
+    return [LFPRefCell heightForKind:[self lf_kindFromName:kindName] hasSubtitle:(subtitle.length > 0)];
+}
+
+#pragma mark - 读写偏好
+
+- (id)lf_valueForSpecifier:(PSSpecifier *)spec {
+    NSString *key = LFStringFor([spec propertyForKey:@"key"]);
+    id fallback = [spec propertyForKey:@"default"];
+    if (!key.length) return fallback;
+    id v = [LFDefaults() objectForKey:key];
+    return v ?: fallback;
+}
+
+- (void)lf_writeValue:(id)value specifier:(PSSpecifier *)spec {
+    // 两条路都写一遍：
+    // ① setPreferenceValue:specifier: —— PSListController 自己那条，会把值落到
+    //    specifier 上写的 defaults 域，并且我们重写的方法里还会广播 Darwin 通知；
+    // ② 直接写同一个 suite —— 本进程的 NSUserDefaults 缓存跟着更新，
+    //    下次重建单元格读回来才是刚拨的值（否则可能出现「拨了又跳回去」）。
+    @try {
+        [self setPreferenceValue:value specifier:spec];
+    } @catch (__unused NSException *e) {
+        NSLog(@"[LyricFlowX] prefs 写入失败: %@", e);
+    }
+    NSString *key = LFStringFor([spec propertyForKey:@"key"]);
+    if (key.length) {
+        NSUserDefaults *d = LFDefaults();
+        [d setObject:value forKey:key];
+        [d synchronize];
+    }
+}
+
+/// 选择项右侧只显示「当前值」，行标题固定不动 —— 这样标题不会变长变短，
+/// 一整列看起来是齐的（3.6.20 的做法是把值拼进标题，字多了会挤成一团）。
+- (NSString *)lf_valueTextForSpecifier:(PSSpecifier *)s {
+    NSString *action = LFStringFor([s propertyForKey:@"action"]);
+    if (!action.length) return nil;
+
+    if ([action isEqualToString:@"pickDisplayMode"]) {
+        NSInteger v = [self integerPreferenceForKey:@"displayMode" fallback:1];
+        if (v < 1 || v > 3) v = 1;
+        return LFDisplayModeShortTitles()[v - 1];
+    }
+    if ([action isEqualToString:@"pickFontFamily"]) {
+        NSInteger v = [self integerPreferenceForKey:@"lyricFontFamily" fallback:0];
+        if (v < 0 || v > 4) v = 0;
+        return LFFontFamilyShortTitles()[v];
+    }
+    if ([action isEqualToString:@"pickFontWeight"]) {
+        NSInteger raw = [self integerPreferenceForKey:@"lyricFontWeight" fallback:600];
+        NSInteger idx = (NSInteger)[LFFontWeightValues() indexOfObject:@(raw)];
+        if (idx == (NSInteger)NSNotFound || idx < 0) idx = 3;
+        return LFFontWeightShortTitles()[idx];
+    }
+    return nil;
+}
+
+- (void)lf_refreshVisibleValues {
+    UITableView *tv = self.table;
+    if (!tv) return;
+    @try {
+        for (UITableViewCell *cell in [tv.visibleCells copy]) {
+            if (![cell isKindOfClass:[LFPRefCell class]]) continue;
+            LFPRefCell *refCell = (LFPRefCell *)cell;
+            NSString *text = [self lf_valueTextForSpecifier:refCell.specifier];
+            if (text) [refCell updateValueText:text];
+        }
+    } @catch (__unused NSException *e) {
+        NSLog(@"[LyricFlowX] prefs 刷新数值失败: %@", e);
+    }
+}
+
+- (NSInteger)integerPreferenceForKey:(NSString *)key fallback:(NSInteger)fallback {
+    id v = [LFDefaults() objectForKey:key];
+    if (![v isKindOfClass:[NSNumber class]]) return fallback;
+    return [v integerValue];
+}
+
+- (void)setIntegerPreference:(NSInteger)value forKey:(NSString *)key {
+    NSUserDefaults *d = LFDefaults();
+    [d setInteger:value forKey:key];
+    [d synchronize];
+    notify_post("com.danny.lyricflowx/prefsDidChange");   // 立刻让 SpringBoard 里的 tweak 重排
+    [self lf_refreshVisibleValues];
+}
+
+#pragma mark - 点击处理
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    PSSpecifier *spec = [self lf_specifierAtIndexPath:indexPath];
+    NSString *action = LFStringFor([spec propertyForKey:@"action"]);
+    if (action.length) {
+        BOOL handled = YES;
+        if ([action isEqualToString:@"pickDisplayMode"]) {
+            [self pickDisplayMode:spec];
+        } else if ([action isEqualToString:@"pickFontFamily"]) {
+            [self pickFontFamily:spec];
+        } else if ([action isEqualToString:@"pickFontWeight"]) {
+            [self pickFontWeight:spec];
+        } else if ([action isEqualToString:@"showTrace"]) {
+            [self showTrace];
+        } else {
+            handled = NO;
+        }
+        if (handled) {
             [tableView deselectRowAtIndexPath:indexPath animated:YES];
-            [self clearLyricCache];
             return;
         }
     }
@@ -130,10 +360,6 @@ static NSUserDefaults *LFDefaults(void) {
 
 #pragma mark - 选择项（字体 / 粗细 / 排版）
 
-/// 这三项在 plist 里是 PSButtonCell + action。
-/// 早先用的是 PSListItemsCell + validValues/validTitles —— 那套在 PL 里只会渲染成
-/// 一行普通文字（截图里那两行空白的「歌词字体 / 字体粗细」就是它），既没有箭头也没有
-/// 跳转目标，点上去毫无反应。改成自己弹选择框，行为完全可控。
 - (void)pickDisplayMode:(PSSpecifier *)spec {
     NSInteger cur = [self integerPreferenceForKey:@"displayMode" fallback:1];
     if (cur < 1 || cur > 3) cur = 1;
@@ -169,10 +395,8 @@ static NSUserDefaults *LFDefaults(void) {
     }];
 }
 
-// PL 的 PSButtonCell 派发 action 的方式在不同系统版本上不一致：
-// 有的带 specifier 参数调 `pickFontFamily:`，有的按无参调 `pickFontFamily`，
-// 还有的干脆只走进 didSelectRow 而不碰 action（表现就是「点了一点反应都没有」）。
-// 所以两种签名都实现一遍，再由下面的 didSelectRow 兜底。
+// PL 的 action 派发方式在不同系统版本上不一致（带 specifier / 不带 / 根本不派发），
+// 所以两种签名都实现一遍，再由上面的 didSelectRow 兜底。
 - (void)pickDisplayMode { [self pickDisplayMode:nil]; }
 - (void)pickFontFamily  { [self pickFontFamily:nil]; }
 - (void)pickFontWeight  { [self pickFontWeight:nil]; }
@@ -182,8 +406,7 @@ static NSUserDefaults *LFDefaults(void) {
                    currentIndex:(NSInteger)currentIndex
                        onSelect:(void (^)(NSInteger index))onSelect {
     // 3.6.3 之前这里是 UIAlertController(actionSheet)：在设置进程里一点就闪退。
-    // 现在改成在导航栈里压一个原生列表页 —— 不弹 modal、不碰 popover，
-    // 点行就是普通的 tableView 回调，选完自动返回上一层。
+    // 现在改成在导航栈里压一个原生列表页 —— 不弹 modal、不碰 popover。
     UINavigationController *nav = self.navigationController;
     if (!nav) return;
     // action 万一被连发两次（PL + didSelectRow 都触发），别叠两层
@@ -198,116 +421,7 @@ static NSUserDefaults *LFDefaults(void) {
     [nav pushViewController:list animated:YES];
 }
 
-- (NSInteger)integerPreferenceForKey:(NSString *)key fallback:(NSInteger)fallback {
-    id v = [LFDefaults() objectForKey:key];
-    if (![v isKindOfClass:[NSNumber class]]) return fallback;
-    return [v integerValue];
-}
-
-- (void)setIntegerPreference:(NSInteger)value forKey:(NSString *)key {
-    NSUserDefaults *d = LFDefaults();
-    [d setInteger:value forKey:key];
-    [d synchronize];
-    notify_post("com.danny.lyricflowx/prefsDidChange");   // 立刻让 SpringBoard 里的 tweak 重排
-    [self applyChoiceLabels];     // 写 name（行标题真正读的那个字段）
-    [self refreshVisibleChoiceTitles];   // 顺手把可见行也改掉，返回时不会是旧值
-}
-
-/// 把「当前选中项」写回按钮标题，回到设置页一眼就能看出选的是什么。
-/// 返回 nil 表示这一行不是选择项。
-- (NSString *)choiceTitleForSpecifier:(PSSpecifier *)s {
-    NSString *action = [s propertyForKey:@"action"];
-    if (![action isKindOfClass:[NSString class]]) return nil;
-
-    if ([action isEqualToString:@"pickDisplayMode"]) {
-        NSInteger v = [self integerPreferenceForKey:@"displayMode" fallback:1];
-        if (v < 1 || v > 3) v = 1;
-        return [NSString stringWithFormat:@"歌词排版：%@", LFDisplayModeTitles()[v - 1]];
-    }
-    if ([action isEqualToString:@"pickFontFamily"]) {
-        NSInteger v = [self integerPreferenceForKey:@"lyricFontFamily" fallback:0];
-        if (v < 0 || v > 4) v = 0;
-        return [NSString stringWithFormat:@"歌词字体：%@", LFFontFamilyTitles()[v]];
-    }
-    if ([action isEqualToString:@"pickFontWeight"]) {
-        NSInteger raw = [self integerPreferenceForKey:@"lyricFontWeight" fallback:600];
-        NSInteger idx = (NSInteger)[LFFontWeightValues() indexOfObject:@(raw)];
-        if (idx == (NSInteger)NSNotFound || idx < 0) idx = 3;
-        return [NSString stringWithFormat:@"字体粗细：%@", LFFontWeightTitles()[idx]];
-    }
-    return nil;
-}
-
-/// 把「当前选中项」写回每一行的 label。返回后由调用方决定要不要重画整表。
-/// 注意：这里**只改 label**，不调 reloadSpecifier、不碰单元格 —— 上面那段注释说的
-/// 两处崩溃都来自这两个动作。PSSpecifier 的 name 就是 label 的别名，
-/// 所以改完 label，新创建的单元格天然带着新文字。
-- (void)applyChoiceLabels {
-    NSArray<PSSpecifier *> *all = _specifiers;
-    if (!all.count) return;
-    // 拿一份拷贝再遍历：setProperty 有可能会让 PL 重排自己的数组，
-    // 直接对着 all 枚举就是「边枚举边改」，属于崩溃高发区。
-    BOOL changed = NO;
-    for (PSSpecifier *s in [all copy]) {
-        NSString *label = [self choiceTitleForSpecifier:s];
-        if (!label) continue;
-        // 关键：PSLinkCell 的标题读的是 specifier.name，不是 properties 里的 label。
-        // 之前只写了 @"label"，所以「值改了、行标题不变」——三个选择项全中。
-        if (![label isEqualToString:s.name]) {
-            s.name = label;
-            [s setProperty:label forKey:@"label"];
-            changed = YES;
-        }
-    }
-    if (changed) _labelsDirty = YES;
-}
-
-/// 直接把当前可见的那几行标题改掉，不等 reloadData。
-/// reloadData 走的是「回收 → 重建 → 读 name」，中间任何一步被系统插队都可能还是旧文字；
-/// 这里多写一次 UILabel，返回设置页那一瞬间就已经是新值了。
-- (void)refreshVisibleChoiceTitles {
-    UITableView *tv = self.table;
-    if (!tv) return;
-    for (UITableViewCell *cell in tv.visibleCells) {
-        if (![cell isKindOfClass:[PSTableCell class]]) continue;
-        PSSpecifier *s = [(PSTableCell *)cell specifier];
-        NSString *label = [self choiceTitleForSpecifier:s];
-        if (!label) continue;
-        @try {
-            UILabel *t = [(PSTableCell *)cell titleLabel];
-            if (t && ![t.text isEqualToString:label]) t.text = label;
-        } @catch (__unused NSException *e) {
-            NSLog(@"[LyricFlowX] prefs 改行标题失败: %@", e);
-        }
-    }
-}
-
-/// 清除本地歌词缓存。
-/// 目录交给 SpringBoard 里的取词器写，设置进程只负责删文件 + 广播；
-/// 内存里那份 NSCache 由 tweak 那边收到通知后自己清。
-- (void)clearLyricCache {
-    NSString *dir = @"/var/mobile/Library/Caches/LyricFlowLite";
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:NULL];
-    NSUInteger n = 0;
-    for (NSString *name in names) {
-        if ([fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:NULL]) n++;
-    }
-    notify_post("com.danny.lyricflowx/clearCache");
-
-    NSString *text = [NSString stringWithFormat:
-        @"已清除 %lu 个本地歌词缓存文件。\n\n下次切歌或开始播放时会重新匹配最新歌词；"
-        @"已经缓存过的歌也会重新取一次。\n\n如果某首歌一直匹配错，先在「播放器适配」里"
-        @"打开「优先使用播放器上报的歌词行」，让插件直接用播放器报上来的那句歌词，"
-        @"不依赖歌词库。", (unsigned long)n];
-    UINavigationController *nav = self.navigationController;
-    if (!nav) return;
-    LFPInfoController *info = [[LFPInfoController alloc] initWithTitle:@"清除歌词缓存"
-                                                                 text:text
-                                                           clearTitle:nil
-                                                              onClear:nil];
-    [nav pushViewController:info animated:YES];
-}
+#pragma mark - 崩溃现场
 
 /// 崩溃现场（黑匣子）。插件在关键阶段都会往 .lfx_trace.log 追加一行，
 /// 崩在哪一步（取词 / 铺行 / 刷新）最后一行就停在那里。

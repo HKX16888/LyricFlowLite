@@ -59,7 +59,6 @@ static CFStringRef gMRDuration = NULL;
 static CFStringRef gMRElapsed = NULL;
 static CFStringRef gMRPlaybackRate = NULL;
 static CFStringRef gMRArtwork = NULL;
-static CFStringRef gMRAlbum = NULL;
 static NSString *gMRNotifInfoDidChange = nil;
 static NSString *gMRNotifIsPlayingDidChange = nil;
 static void (*gMRGetNowPlayingInfo)(dispatch_queue_t, void (^)(CFDictionaryRef)) = NULL;
@@ -79,7 +78,6 @@ static void LFLoadMediaRemote(void) {
         gMRElapsed = CFSTR("kMRMediaRemoteNowPlayingInfoElapsedTime");
         gMRPlaybackRate = CFSTR("kMRMediaRemoteNowPlayingInfoPlaybackRate");
         gMRArtwork = CFSTR("kMRMediaRemoteNowPlayingInfoArtworkData");
-        gMRAlbum = CFSTR("kMRMediaRemoteNowPlayingInfoAlbum");
 
         void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
         if (!h) return;
@@ -94,7 +92,6 @@ static void LFLoadMediaRemote(void) {
         if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoElapsedTime", h))) gMRElapsed = v;
         if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoPlaybackRate", h))) gMRPlaybackRate = v;
         if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoArtworkData", h))) gMRArtwork = v;
-        if ((v = LFMRString("kMRMediaRemoteNowPlayingInfoAlbum", h))) gMRAlbum = v;
 
         CFStringRef *n = (CFStringRef *)dlsym(h, "kMRMediaRemoteNowPlayingInfoDidChangeNotification");
         gMRNotifInfoDidChange = n ? (__bridge NSString *)(*n) : nil;
@@ -149,19 +146,6 @@ static NSString *LFNormalizeTrackName(NSString *s) {
 }
 
 /// 曲目键：歌手 + 曲名（都归一化过）。只用于每曲偏移的存取与日志，不参与任何崩溃判断。
-/// 封面指纹：长度 + 前 512 字节的 FNV，够区分同一首歌 vs 换封面，成本可忽略。
-static NSUInteger LFArtworkStamp(NSData *data) {
-    if (![data isKindOfClass:[NSData class]] || data.length < 16) return 0;
-    const uint8_t *p = (const uint8_t *)data.bytes;
-    NSUInteger n = MIN((NSUInteger)data.length, (NSUInteger)512);
-    uint64_t h = 1469598103934665603ULL;
-    for (NSUInteger i = 0; i < n; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return (NSUInteger)((h ^ (uint64_t)data.length) & 0xFFFFFFFFFFFFULL);
-}
-
 static NSString *LFTrackKey(NSString *title, NSString *artist) {
     NSString *t = LFNormalizeTrackName(title);
     if (!t.length) return @"";
@@ -200,22 +184,6 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 @property (nonatomic) NSTimeInterval lyricFetchedAt;
 @property (nonatomic) NSTimeInterval lastReassert;
 
-// ---------- 「标题里轮流变歌词」的国产 App 适配 ----------
-// 这类 App 把当前这一句写进 Now Playing 的 title，每换一句标题就变一次。
-// 旧逻辑把「标题变了」当成「切歌了」：清空歌词 → 用歌词当歌名去搜 → 搜不到或搜错，
-// 于是整首歌一直在闪、一直是别的歌的歌词。以下字段用来把「同一首歌里的标题变化」
-// 和真正的切歌分开。
-@property (nonatomic, copy) NSString *songID;        // 歌手|时长|封面指纹
-@property (nonatomic, copy) NSString *songTitle;     // 这首歌真正的歌名（第一次上报的标题）
-@property (nonatomic, copy) NSString *albumTitle;
-@property (nonatomic) NSUInteger artworkStamp;
-@property (nonatomic) NSInteger titleFlips;          // 同一身份下标题变了几次
-@property (nonatomic) NSInteger unmatchedFlips;      // 连续几次标题没对上歌词
-@property (nonatomic, strong) NSMutableArray<NSDictionary *> *reportedLines;
-@property (nonatomic) BOOL usingPlayerLines;         // 正在用「上报行」自建的时间轴
-@property (nonatomic) BOOL lineSyncActive;           // 已用标题行对齐过进度
-@property (nonatomic, strong) NSMutableArray<NSNumber *> *flipTimes;   // 最近标题变化的时刻
-
 /// 锁屏本体是不是真的在屏上（默认 YES）。
 /// 长按相机 / 解锁 / 全屏应用时置 NO，歌词层就不再每 0.5 秒把自己顶回可见 ——
 /// 否则打开相机后歌词会浮在取景框上面。
@@ -226,10 +194,6 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 - (void)attachOverlayIfNeeded;
 - (void)fetchLyricsForCurrent;
 - (void)timerTickInner;
-
-/// 处理「同一首歌里标题变了」：先用它对行，对不上就攒着，够几行就自己搭一条时间轴。
-- (void)handleReportedLine:(NSString *)text;
-- (void)buildTrackFromReportedLines;
 
 /// MediaRemote 上报的 elapsed 是否「真的推进了」。
 /// 三方播放器基本是「一首歌只在开始时报一次」，之后系统里一直缓存同一个旧值。
@@ -300,14 +264,6 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         }
     });
 
-    // 设置里「清除歌词缓存」：磁盘那份由设置进程删，内存这份在 SpringBoard 里，
-    // 不走通知的话会一直命中旧歌词，看起来像「清了没用」。
-    static int clearToken = 0;
-    notify_register_dispatch("com.danny.lyricflowx/clearCache", &clearToken,
-                             dispatch_get_main_queue(), ^(int token) {
-        [[LFLyricFetcher shared] clearMemoryCache];
-    });
-
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (gMRNotifInfoDidChange) {
         [nc addObserver:self selector:@selector(nowPlayingChanged:) name:gMRNotifInfoDidChange object:nil];
@@ -373,16 +329,6 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         self.currentArtworkKey = nil;
         [self refreshNowPlaying];
     }
-    // 关掉「优先使用播放器上报的歌词行」：把自建时间轴撤掉，回到正常取词，
-    // 否则它会一直用那份只有几行的临时歌词，看起来像「歌词变少了」。
-    if (![LFPreferences shared].preferPlayerLyricLines && self.usingPlayerLines) {
-        self.usingPlayerLines = NO;
-        self.lineSyncActive = NO;
-        self.unmatchedFlips = 0;
-        self.reportedLines = [NSMutableArray array];
-        [self.overlay clear];
-        [self fetchLyricsForCurrent];
-    }
     [self.overlay refreshStyle];
 }
 
@@ -400,13 +346,11 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 
         NSString *title  = info ? d[(__bridge id)gMRTitle]  : nil;
         NSString *artist = info ? d[(__bridge id)gMRArtist] : nil;
-        NSString *album  = info ? d[(__bridge id)gMRAlbum]  : nil;
         // 归一化：去零宽字符/全角空格/换行，压掉多余空格。
         // 不这么做的话，标题里夹一个不可见字符就会让下面的 equal 判断反复失效，
         // 表现成「一直以为切歌了」→ 反复重建歌词层，是最容易把 SpringBoard 拖死的一条路径。
         title  = [title isKindOfClass:[NSString class]]  ? LFNormalizeTrackName(title)  : @"";
         artist = [artist isKindOfClass:[NSString class]] ? LFNormalizeTrackName(artist) : @"";
-        album  = [album isKindOfClass:[NSString class]]  ? LFNormalizeTrackName(album)  : @"";
 
         if (!title.length) {
             [s scheduleGracefulClear];
@@ -419,80 +363,15 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         NSNumber *rtNum  = info ? d[(__bridge id)gMRPlaybackRate] : nil;
         NSTimeInterval duration = [durNum isKindOfClass:[NSNumber class]] ? durNum.doubleValue : 0;
 
-        NSData *art = info ? d[(__bridge id)gMRArtwork] : nil;
-        NSUInteger stamp = LFArtworkStamp(art);
+        BOOL changed = ![title isEqualToString:s.currentTitle] ||
+                       ![artist isEqualToString:s.currentArtist];
 
-        // 身份 = 歌手 + 时长 + 封面指纹。歌词标题一句一换，但这三样通常不变。
-        // 用它来判断「还是不是同一首歌」，才不会把换行当成换歌。
-        // 有些 App 上报时会漏字段（artist 空一拍、duration 0 一拍）：
-        // 只要封面还是同一张，就沿用上一次的值，免得身份抖一下就被当成切歌。
-        BOOL sameArtwork = (stamp != 0 && stamp == s.artworkStamp);
-        if (sameArtwork && !artist.length && s.currentArtist.length) artist = s.currentArtist;
-        // duration 报 0 只代表「这次没报」，不是真的 0 秒：沿用上一次，别让身份抖一下
-        if (duration <= 0.5 && s.currentDuration > 0.5) duration = s.currentDuration;
-        NSString *ident = [NSString stringWithFormat:@"%@|%.0f|%lu",
-                           artist, MAX(0.0, duration), (unsigned long)stamp];
-        BOOL weakIdentity = (artist.length == 0 && duration <= 0.5 && stamp == 0);
-        NSTimeInterval est = [s estimatedElapsed];
-        BOOL elapsedBack = ([elNum isKindOfClass:[NSNumber class]] && s.hasBase &&
-                            elNum.doubleValue + 2.0 < est);
-        BOOL titleChanged = ![title isEqualToString:(s.currentTitle ?: @"")] ||
-                            ![artist isEqualToString:(s.currentArtist ?: @"")];
+        s.currentTitle    = title;
+        s.currentArtist   = artist;
+        s.currentDuration = duration;
+        s.currentTrackKey = [NSString stringWithFormat:@"%@_%@", title, artist ?: @""];
 
-        // 记录最近的标题变化时刻。一首歌里几秒换一次标题，只可能是「把歌词写进标题」，
-        // 不可能是真的切歌 —— 这条兜底在 App 连歌手/时长一起改、身份对不上时也能救回来。
-        NSTimeInterval nowC = CACurrentMediaTime();
-        if (!s.flipTimes) s.flipTimes = [NSMutableArray array];
-        while (s.flipTimes.count && nowC - s.flipTimes.firstObject.doubleValue > 45.0) {
-            [s.flipTimes removeObjectAtIndex:0];
-        }
-        if (titleChanged) [s.flipTimes addObject:@(nowC)];
-        BOOL rapidRotation = (s.flipTimes.count >= 5);
-
-        BOOL sameSong = (s.songID.length && [ident isEqualToString:s.songID] &&
-                         !weakIdentity && !elapsedBack);
-        // 更硬的一条：同一张封面 + 时长几乎一致，就算 App 连歌手字段也一起改（少数播放器
-        // 会把「歌词 - 歌手」整串塞进 now playing），也仍判定为同一首。
-        if (!sameSong && !elapsedBack && stamp != 0 && stamp == s.artworkStamp &&
-            s.currentDuration > 5.0 && fabs(duration - s.currentDuration) <= 1.5) {
-            sameSong = YES;
-            s.songID = ident;
-        }
-        if (!sameSong && !elapsedBack && rapidRotation &&
-            s.currentDuration > 5.0 && fabs(duration - s.currentDuration) <= 1.5) {
-            sameSong = YES;
-            s.songID = ident;
-        }
-        // 时长经常是第二拍才上报：artist/封面都没变、只是时长从 0 变成真值，
-        // 这不算换歌，补上时长继续走，免得白白清一次屏。
-        BOOL durationLearned = (s.songID.length && !sameSong && !elapsedBack &&
-                                stamp == s.artworkStamp &&
-                                artist.length && [artist isEqualToString:(s.currentArtist ?: @"")] &&
-                                s.currentDuration <= 0.5 && duration > 0.5);
-        if (durationLearned) {
-            s.songID = ident;
-            s.currentDuration = duration;
-            sameSong = YES;
-        }
-
-        if (!sameSong) {
-            // ---------- 真·切歌 ----------
-            s.songID = ident;
-            s.songTitle = title;
-            s.albumTitle = album;
-            s.artworkStamp = stamp;
-            s.titleFlips = 0;
-            s.unmatchedFlips = 0;
-            s.reportedLines = [NSMutableArray array];
-            s.flipTimes = [NSMutableArray array];
-            s.usingPlayerLines = NO;
-            s.lineSyncActive = NO;
-
-            s.currentTitle    = title;
-            s.currentArtist   = artist;
-            s.currentDuration = duration;
-            s.currentTrackKey = LFTrackKey(title, artist);
-
+        if (changed) {
             LFTrace("track: %s | %s (dur %.0f)", title.UTF8String, artist.UTF8String, duration);
             s.currentOffset = [[LFPreferences shared] offsetForTrackKey:s.currentTrackKey];
             s.overlay.currentOffset = s.currentOffset;
@@ -508,32 +387,20 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 
             [s.overlay clear];          // 换歌：先把上一首撤掉
             [s fetchLyricsForCurrent];
-        } else if (titleChanged) {
-            // ---------- 同一首歌，标题变了 ----------
-            // 网易云 / QQ 音乐这类 App 把「当前这一句」写进标题，每两秒换一次。
-            // 以前这里被当成切歌：清空 → 拿歌词去搜歌名 → 永远搜错，
-            // 这就是「歌词一直闪、一直是别的歌」的根源。现在只把它当成「行位置上报」。
-            s.currentTitle = title;
-            s.currentDuration = duration;
-
-            BOOL backToSongName = (s.songTitle.length &&
-                                   [title caseInsensitiveCompare:s.songTitle] == NSOrderedSame);
-            if (!backToSongName) {
-                s.titleFlips++;
-                [s handleReportedLine:title];
-            }
         } else {
-            // ---------- 同一句标题：只做「明显拖动」的校准 ----------
-            s.currentDuration = duration;
+            // 同一首歌：只有「进度被明显拖动」才重新对齐，否则完全交给本地时间轴。
+            //
+            // 关键：先确认 elapsed 是「推进过的真值」。
+            // 解锁几十秒再回锁屏会走到这里（viewDidAppear → attachOverlayIfNeeded
+            // → refreshNowPlaying），而 MediaRemote 里放的往往还是解锁前那次上报的
+            // 缓存值。原来只看「差值 > 1.5s」，几十秒的差值把本地时间轴硬拉回旧值 ——
+            // 表现就是「回到锁屏歌词还停在上次那个进度，然后从那里继续走」。
             if ([elNum isKindOfClass:[NSNumber class]] && s.hasBase) {
                 NSTimeInterval e = elNum.doubleValue;
                 if ([s mrElapsedIsFresh:e]) {
                     s.lastMRElapsed = e;
                     s.hasLastMR = YES;
-                    // 已经在按「上报的歌词行」对齐：它那个 elapsed 经常是旧的，
-                    // 再拿它纠偏就会把行位置拽回去，所以这条路径主动让位。
-                    BOOL trust = !(s.lineSyncActive && s.titleFlips >= 2);
-                    if (trust && fabs(e - est) > 1.5) {
+                    if (fabs(e - [s estimatedElapsed]) > 1.5) {
                         double r = [rtNum isKindOfClass:[NSNumber class]] ? rtNum.doubleValue : 1.0;
                         [s rebaseElapsed:e rate:r];
                     }
@@ -542,11 +409,11 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
             if (s.lockScreenPresented) [s.overlay show];
         }
 
-        // 封面配色（只有用户主动开了「跟随封面取色」才做，默认白字，不白白烧 CPU）。
-        // key 用封面指纹，不再拼标题 —— 否则标题每换一句就重新取一次色。
+        // 封面配色（只有用户主动开了「跟随封面取色」才做，默认白字，不白白烧 CPU）
+        NSData *art = info ? d[(__bridge id)gMRArtwork] : nil;
         if ([LFPreferences shared].followArtworkColor &&
-            [art isKindOfClass:[NSData class]] && art.length && stamp) {
-            NSString *artKey = [NSString stringWithFormat:@"%lu", (unsigned long)stamp];
+            [art isKindOfClass:[NSData class]] && art.length) {
+            NSString *artKey = [NSString stringWithFormat:@"%lu-%@", (unsigned long)art.length, title];
             if (![artKey isEqualToString:s.currentArtworkKey]) {
                 s.currentArtworkKey = artKey;
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -565,92 +432,12 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
     });
 }
 
-#pragma mark - 播放器上报的歌词行（国产 App 适配）
-
-/// 同一首歌里标题换了一句：先拿它去对现成歌词的某一行。
-/// 对上了就是一次「精确到行」的进度上报（比 elapsed 可信），直接把时间轴钉到那一行；
-/// 对不上就攒起来，攒够几行用它们自己搭一条时间轴（完全不依赖网络）。
-- (void)handleReportedLine:(NSString *)text {
-    if (!text.length) return;
-    if (![LFPreferences shared].preferPlayerLyricLines) return;
-
-    NSTimeInterval now = [self estimatedElapsed];
-    BOOL found = NO;
-    NSTimeInterval t = [self.overlay timeForLineMatchingText:text nearTime:now found:&found];
-    if (found) {
-        self.unmatchedFlips = 0;
-        self.lineSyncActive = YES;
-        if (fabs(t - now) > 0.9) {
-            [self rebaseElapsed:t rate:(self.playing ? 1.0 : 0.0)];
-            [self.overlay updateAtTime:t + self.currentOffset];
-        }
-        return;
-    }
-
-    self.unmatchedFlips++;
-    if (!self.reportedLines) self.reportedLines = [NSMutableArray array];
-    [self.reportedLines addObject:@{@"t": @(now), @"s": text}];
-    while (self.reportedLines.count > 400) [self.reportedLines removeObjectAtIndex:0];
-
-    // 从头到尾一次都没对上（歌词库匹配成了别的歌，或者根本没取到词）：
-    // 用 App 自己报上来的行搭时间轴。要求连续 3 行都没对上，避开「刚好在间奏」。
-    if (!self.lineSyncActive && self.unmatchedFlips >= 3 && self.reportedLines.count >= 3) {
-        [self buildTrackFromReportedLines];
-    }
-}
-
-- (void)buildTrackFromReportedLines {
-    if (self.reportedLines.count < 2) return;
-    NSMutableArray<LFLyricLine *> *lines = [NSMutableArray array];
-    for (NSDictionary *o in self.reportedLines) {
-        NSString *t = o[@"s"];
-        if (![t isKindOfClass:[NSString class]] || !t.length) continue;
-        LFLyricLine *l = [[LFLyricLine alloc] init];
-        l.time = MAX(0.0, [o[@"t"] doubleValue]);
-        l.text = t;
-        l.words = @[];
-        [lines addObject:l];
-    }
-    if (lines.count < 2) return;
-
-    [lines sortUsingComparator:^NSComparisonResult(LFLyricLine *a, LFLyricLine *b) {
-        if (a.time < b.time) return NSOrderedAscending;
-        if (a.time > b.time) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    // 同一句被重复上报（App 刷新标题）时只留第一次
-    NSMutableArray<LFLyricLine *> *dedup = [NSMutableArray array];
-    NSString *last = nil;
-    for (LFLyricLine *l in lines) {
-        if (last && [l.text isEqualToString:last]) continue;
-        [dedup addObject:l];
-        last = l.text;
-    }
-    if (dedup.count < 2) return;
-
-    @try {
-        LFLyricTrack *tr = [[LFLyricTrack alloc] init];
-        tr.lines = dedup;
-        self.usingPlayerLines = YES;
-        self.lineSyncActive = YES;
-        [self.overlay setLyricTrack:tr];
-        [self.overlay updateAtTime:[self estimatedElapsed] + self.currentOffset];
-        LFTrace("player-line track: %lu lines", (unsigned long)dedup.count);
-    } @catch (NSException *e) {
-        NSLog(@"[LyricFlowX] 用上报行搭时间轴失败: %@", e);
-    }
-}
-
 /// 取当前这首歌的歌词。拿不到就保持现状（绝不清空），由 timerTick 每 3 秒重试一次。
 - (void)fetchLyricsForCurrent {
     @try {
-        // 用「这首歌真正的歌名」去搜。currentTitle 在有歌词标题的 App 上
-        // 每两秒就变成一句歌词，拿它搜等于每句都搜错。
-        NSString *title = self.songTitle.length ? self.songTitle : self.currentTitle;
+        NSString *title = self.currentTitle;
         NSString *artist = self.currentArtist;
         if (!title.length) return;
-        // 已经在用播放器上报的歌词行自建时间轴，就不必再去网上找（也找不到对的时候）
-        if (self.usingPlayerLines) return;
 
         NSString *key = LFTrackKey(title, artist);
         self.lyricFetchedAt = CACurrentMediaTime();
@@ -663,11 +450,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
             @try {
                 typeof(self) s = weakSelf;
                 if (!s) return;
-                // 已经切歌 / 已经不是同一首（标题会变，所以比的是歌名，不是 currentTitle）
-                NSString *nowSong = s.songTitle.length ? s.songTitle : s.currentTitle;
-                if (![title isEqualToString:(nowSong ?: @"")]) return;
-                // 已经用播放器上报的行搭好时间轴了：别让晚到的网络歌词把它顶掉
-                if (s.usingPlayerLines) return;
+                if (![title isEqualToString:s.currentTitle]) return;   // 已经切歌
                 if (t.lines.count) {
                     LFTrace("fetch ok: %lu lines", (unsigned long)t.lines.count);
                     LFTrace("render begin");
@@ -816,11 +599,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
                 }
             }
 
-            // 按「上报的歌词行」对齐时，行位置比它的 elapsed 可信（很多国产 App
-            // 只在开播时报一次，之后一直缓存），别把它拽回去。
-            BOOL trustMR = !(s.lineSyncActive && s.titleFlips >= 2);
-            if (fresh && s.playing && trustMR &&
-                fabs(mrElapsed - [s estimatedElapsed]) > 0.8) {
+            if (fresh && s.playing && fabs(mrElapsed - [s estimatedElapsed]) > 0.8) {
                 [s rebaseElapsed:mrElapsed rate:1.0];
                 [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
             }

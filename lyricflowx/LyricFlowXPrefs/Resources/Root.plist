@@ -2,13 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>title</key>
+	<string>LyricFlowX</string>
 	<key>items</key>
 	<array>
+		<!-- 开头这块是空标题分组：PSListController 靠 PSGroupCell 切分 section，
+		     第一条如果是普通行，容易被当成「没有分组」，所以先垫一个空的。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>外观与显示模式</string>
+			<string></string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -20,7 +24,20 @@
 			<key>key</key>
 			<string>enabled</string>
 			<key>label</key>
-			<string>启用 LyricFlowX 锁屏歌词</string>
+			<string>启用锁屏歌词</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>关掉后锁屏回到系统原样</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>外观与排版</string>
+			<key>footerText</key>
+			<string>三种排版随时换；字体和粗细改完立刻生效，不用注销。</string>
 		</dict>
 		<dict>
 			<key>action</key>
@@ -29,6 +46,34 @@
 			<string>PSLinkCell</string>
 			<key>label</key>
 			<string>歌词排版</string>
+			<key>lfKind</key>
+			<string>link</string>
+			<key>lfSubtitle</key>
+			<string>居中景深、左对齐卡拉OK、ColorFlow</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>pickFontFamily</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>label</key>
+			<string>歌词字体</string>
+			<key>lfKind</key>
+			<string>link</string>
+			<key>lfSubtitle</key>
+			<string>系统自带五款，选完立刻生效</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>pickFontWeight</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>label</key>
+			<string>字体粗细</string>
+			<key>lfKind</key>
+			<string>link</string>
+			<key>lfSubtitle</key>
+			<string>细到粗五档，缺档自动取最近</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -40,7 +85,11 @@
 			<key>key</key>
 			<string>followArtworkColor</string>
 			<key>label</key>
-			<string>歌词颜色跟随封面取色</string>
+			<string>歌词颜色跟随封面</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>关闭时一律纯白，最稳</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -53,6 +102,116 @@
 			<string>depthBlurEnabled</string>
 			<key>label</key>
 			<string>非当前行景深模糊</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>远处几行虚化后退，焦点更集中</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>尺寸与位置</string>
+			<key>footerText</key>
+			<string>滑块松手就生效；特别长的句子会自动缩小，不会溢出屏幕。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>1.0</real>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>lyricFontScale</string>
+			<key>label</key>
+			<string>歌词字号</string>
+			<key>lfKind</key>
+			<string>slider</string>
+			<key>lfFormat</key>
+			<string>scale</string>
+			<key>lfSubtitle</key>
+			<string>整块歌词放大或缩小</string>
+			<key>max</key>
+			<real>1.4</real>
+			<key>min</key>
+			<real>0.8</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>0.0</real>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>lyricLineSpacing</string>
+			<key>label</key>
+			<string>歌词行距</string>
+			<key>lfKind</key>
+			<string>slider</string>
+			<key>lfFormat</key>
+			<string>pt</string>
+			<key>lfSubtitle</key>
+			<string>行与行之间更松或更紧</string>
+			<key>max</key>
+			<real>20.0</real>
+			<key>min</key>
+			<real>-10.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>0.0</real>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>lyricVerticalOffset</string>
+			<key>label</key>
+			<string>整体上下位置</string>
+			<key>lfKind</key>
+			<string>slider</string>
+			<key>lfFormat</key>
+			<string>pt</string>
+			<key>lfSubtitle</key>
+			<string>整块歌词往上或往下挪</string>
+			<key>max</key>
+			<real>160.0</real>
+			<key>min</key>
+			<real>-160.0</real>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>default</key>
+			<real>100.0</real>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>lyricOpacityPercent</string>
+			<key>label</key>
+			<string>整体不透明度</string>
+			<key>lfKind</key>
+			<string>slider</string>
+			<key>lfFormat</key>
+			<string>percent</string>
+			<key>lfSubtitle</key>
+			<string>调低让锁屏壁纸透出来</string>
+			<key>max</key>
+			<real>100.0</real>
+			<key>min</key>
+			<real>20.0</real>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>歌词与交互</string>
+			<key>footerText</key>
+			<string>长按歌词区上下拖动，可微调当前这首歌的时间轴，偏移按曲目单独记住。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -65,34 +224,10 @@
 			<string>karaokeWordSweep</string>
 			<key>label</key>
 			<string>卡拉 OK 逐字扫光</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>四种排版，单指左右轻扫歌词区即可切换；点任意一行跳到那一句。「居中景深」当前行放大、上下渐隐；「左对齐卡拉 OK」逐字扫光，长句和双语最好看；「ColorFlow」跟随封面色调的柔和渐变。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>歌词排版与交互</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>pickFontFamily</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>label</key>
-			<string>歌词字体</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>pickFontWeight</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>label</key>
-			<string>字体粗细</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>当前行按字点亮，长句最好看</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -104,7 +239,11 @@
 			<key>key</key>
 			<string>showTranslation</string>
 			<key>label</key>
-			<string>显示双语翻译 / 副歌词</string>
+			<string>显示双语翻译</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>原文与翻译上下同时在场</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -116,7 +255,11 @@
 			<key>key</key>
 			<string>duetRightAlign</string>
 			<key>label</key>
-			<string>对唱副声部自动右对齐</string>
+			<string>对唱副声部右对齐</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>副声部靠右，像真的对唱</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -128,7 +271,11 @@
 			<key>key</key>
 			<string>tapLineToSeek</string>
 			<key>label</key>
-			<string>点击歌词行跳转进度</string>
+			<string>点击歌词跳转进度</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>点任意一句，播放跳到那一句</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -140,121 +287,20 @@
 			<key>key</key>
 			<string>longPressOffsetEnabled</string>
 			<key>label</key>
-			<string>长按拖动调时间轴偏移</string>
+			<string>长按拖动调偏移</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>微调当前这首歌的歌词时间轴</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>字体五款、粗细五档：中文字体自带的字重有限（苹方最粗只到半粗、楷体只有常规和粗），选不到时会自动退到最近一档，不会悄悄换回系统字体。长按歌词区上下拖动可微调单曲时间轴。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>尺寸与位置</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>1.0</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>lyricFontScale</string>
-			<key>label</key>
-			<string>歌词字号缩放 (0.8 ~ 1.4)</string>
-			<key>max</key>
-			<real>1.4</real>
-			<key>min</key>
-			<real>0.8</real>
-			<key>showValue</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>0.0</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>lyricLineSpacing</string>
-			<key>label</key>
-			<string>歌词行距 (-10 ~ +20)</string>
-			<key>max</key>
-			<real>20.0</real>
-			<key>min</key>
-			<real>-10.0</real>
-			<key>showValue</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>0.0</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>lyricVerticalOffset</string>
-			<key>label</key>
-			<string>歌词整体位置 (-160 ~ +160)</string>
-			<key>max</key>
-			<real>160.0</real>
-			<key>min</key>
-			<real>-160.0</real>
-			<key>showValue</key>
-			<false/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>100.0</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>lyricOpacityPercent</string>
-			<key>label</key>
-			<string>歌词不透明度 (20 ~ 100)</string>
-			<key>max</key>
-			<real>100.0</real>
-			<key>min</key>
-			<real>20.0</real>
-			<key>showValue</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>字号 1.0 为标准；行距正数更松、负数更紧；整体位置负值上移、正值下移。不透明度调到 60 左右就是常见的半透明观感，只影响显示，点击和滚动都不受影响。</string>
-		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>触摸与跟随</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>default</key>
-			<real>63.0</real>
-			<key>defaults</key>
-			<string>com.danny.lyricflowx</string>
-			<key>key</key>
-			<string>touchBottomPercent</string>
-			<key>label</key>
-			<string>歌词能摸到多低 (45 ~ 75)</string>
-			<key>max</key>
-			<real>75.0</real>
-			<key>min</key>
-			<real>45.0</real>
-			<key>showValue</key>
-			<true/>
+			<key>footerText</key>
+			<string>触摸区下边界会自动卡在播放器卡片上沿，调大也不会盖住进度条。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -266,49 +312,48 @@
 			<key>key</key>
 			<string>resumeDelaySeconds</string>
 			<key>label</key>
-			<string>滑动后恢复跟随 (1 ~ 10 秒)</string>
+			<string>滑动后恢复跟随</string>
+			<key>lfKind</key>
+			<string>slider</string>
+			<key>lfFormat</key>
+			<string>sec</string>
+			<key>lfSubtitle</key>
+			<string>松手后几秒自动追回当前句</string>
 			<key>max</key>
 			<real>10.0</real>
 			<key>min</key>
 			<real>1.0</real>
-			<key>showValue</key>
-			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>歌词会自动量出播放器卡片的上边缘，触摸区默认卡在那里，点封面、进度条不会误跳歌。手动滑动后要等几秒才恢复跟随，调大可以多看一会儿。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>播放器适配</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
+			<string>PSSliderCell</string>
 			<key>default</key>
-			<true/>
+			<real>63.0</real>
 			<key>defaults</key>
 			<string>com.danny.lyricflowx</string>
 			<key>key</key>
-			<string>preferPlayerLyricLines</string>
+			<string>touchBottomPercent</string>
 			<key>label</key>
-			<string>优先使用播放器上报的歌词行</string>
+			<string>歌词可触区下边界</string>
+			<key>lfKind</key>
+			<string>slider</string>
+			<key>lfFormat</key>
+			<string>percent</string>
+			<key>lfSubtitle</key>
+			<string>歌词能摸到多低，不压播放器</string>
+			<key>max</key>
+			<real>75.0</real>
+			<key>min</key>
+			<real>45.0</real>
 		</dict>
+
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>诊断</string>
 			<key>footerText</key>
-			<string>网易云、QQ 音乐这类 App 接入系统播放器后，会把「当前这一句」写进本该显示歌名的位置并轮流变化。开启后按它上报的行直接对齐进度；完全对不上现成歌词时，用这些行自建时间轴，不再联网搜错歌。Apple Music 等正常上报歌名的播放器不受影响。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>诊断与缓存</string>
+			<string>插件把切歌、取词、铺行、第一步刷新写进日志；真崩过的话，最后一行就是出问题的那一步。</string>
 		</dict>
 		<dict>
 			<key>action</key>
@@ -317,23 +362,11 @@
 			<string>PSLinkCell</string>
 			<key>label</key>
 			<string>查看上次崩溃现场</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>clearLyricCache</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>label</key>
-			<string>清除歌词缓存</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>黑匣子会把「切歌 / 取词 / 铺行 / 首次刷新」一步步记下来并立刻写盘；真崩过的话最后一行就停在出问题那一步，点开截图即可定位。清除缓存后下次切歌会重新匹配最新歌词。</string>
+			<key>lfKind</key>
+			<string>link</string>
+			<key>lfSubtitle</key>
+			<string>最后几十行，截图就能定位</string>
 		</dict>
 	</array>
-	<key>title</key>
-	<string>LyricFlowX</string>
 </dict>
 </plist>
