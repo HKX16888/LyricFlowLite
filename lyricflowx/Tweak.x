@@ -214,6 +214,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *reportedLines;
 @property (nonatomic) BOOL usingPlayerLines;         // 正在用「上报行」自建的时间轴
 @property (nonatomic) BOOL lineSyncActive;           // 已用标题行对齐过进度
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *flipTimes;   // 最近标题变化的时刻
 
 /// 锁屏本体是不是真的在屏上（默认 YES）。
 /// 长按相机 / 解锁 / 全屏应用时置 NO，歌词层就不再每 0.5 秒把自己顶回可见 ——
@@ -446,6 +447,10 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
             sameSong = YES;
             s.songID = ident;
         }
+        if (!sameSong && !elapsedBack && rapidRotation) {
+            sameSong = YES;
+            s.songID = ident;
+        }
         // 时长经常是第二拍才上报：artist/封面都没变、只是时长从 0 变成真值，
         // 这不算换歌，补上时长继续走，免得白白清一次屏。
         BOOL durationLearned = (s.songID.length && !sameSong && !elapsedBack &&
@@ -460,6 +465,16 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         BOOL titleChanged = ![title isEqualToString:(s.currentTitle ?: @"")] ||
                             ![artist isEqualToString:(s.currentArtist ?: @"")];
 
+        // 记录最近的标题变化时刻。一首歌里几秒换一次标题，只可能是「把歌词写进标题」，
+        // 不可能是真的切歌 —— 这条兜底在 App 连歌手/时长一起改、身份对不上时也能救回来。
+        NSTimeInterval nowC = CACurrentMediaTime();
+        if (!s.flipTimes) s.flipTimes = [NSMutableArray array];
+        while (s.flipTimes.count && nowC - s.flipTimes.firstObject.doubleValue > 45.0) {
+            [s.flipTimes removeObjectAtIndex:0];
+        }
+        if (titleChanged) [s.flipTimes addObject:@(nowC)];
+        BOOL rapidRotation = (s.flipTimes.count >= 5);
+
         if (!sameSong) {
             // ---------- 真·切歌 ----------
             s.songID = ident;
@@ -469,6 +484,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
             s.titleFlips = 0;
             s.unmatchedFlips = 0;
             s.reportedLines = [NSMutableArray array];
+            s.flipTimes = [NSMutableArray array];
             s.usingPlayerLines = NO;
             s.lineSyncActive = NO;
 
