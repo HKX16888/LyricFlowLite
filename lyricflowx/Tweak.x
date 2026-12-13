@@ -438,6 +438,14 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
                             elNum.doubleValue + 2.0 < est);
         BOOL sameSong = (s.songID.length && [ident isEqualToString:s.songID] &&
                          !weakIdentity && !elapsedBack);
+        // 更硬的一条：同一张封面 + 时长几乎一致，就算 App 连歌手字段也一起改（少数播放器
+        // 会把「歌词 - 歌手」整串塞进 now playing），也仍判定为同一首。
+        // 否则每换一句都会清屏重取，表现就是「一直在闪、一直不是这首歌」。
+        if (!sameSong && !elapsedBack && stamp != 0 && stamp == s.artworkStamp &&
+            s.currentDuration > 5.0 && fabs(duration - s.currentDuration) <= 1.5) {
+            sameSong = YES;
+            s.songID = ident;
+        }
         // 时长经常是第二拍才上报：artist/封面都没变、只是时长从 0 变成真值，
         // 这不算换歌，补上时长继续走，免得白白清一次屏。
         BOOL durationLearned = (s.songID.length && !sameSong && !elapsedBack &&
