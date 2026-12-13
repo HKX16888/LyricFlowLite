@@ -302,7 +302,8 @@ typedef NS_ENUM(NSInteger, LFPSection) {
         case LFPSectionCurrent:
             return _record.count ? 6 : 1;
         case LFPSectionActions:
-            return [self lf_currentIsManual] ? 2 : 1;
+            // 0 看完整歌词 / 1 重新取词 / 2 清手动配对（只有手动配对时才有）
+            return [self lf_currentIsManual] ? 3 : 2;
         case LFPSectionManual:
             return _results.count ? (NSInteger)_results.count : 1;
         case LFPSectionOverrides:
@@ -448,6 +449,9 @@ typedef NS_ENUM(NSInteger, LFPSection) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         cell.textLabel.font = [UIFont systemFontOfSize:16.0];
         if (indexPath.row == 0) {
+            cell.textLabel.text = @"查看这份的完整歌词";
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"重新获取这首歌的歌词";
             cell.textLabel.textColor = [UIColor systemBlueColor];
         } else {
@@ -515,7 +519,8 @@ typedef NS_ENUM(NSInteger, LFPSection) {
     NSInteger section = indexPath.section;
 
     if (section == LFPSectionActions) {
-        if (indexPath.row == 0) [self lf_refetchCurrent];
+        if (indexPath.row == 0) [self lf_showCurrentLyrics];
+        else if (indexPath.row == 1) [self lf_refetchCurrent];
         else [self lf_removeCurrentOverride];
         return;
     }
@@ -540,6 +545,38 @@ typedef NS_ENUM(NSInteger, LFPSection) {
                                           onSave:nil];
         [self.navigationController pushViewController:p animated:YES];
     }
+}
+
+/// 把当前这份完整读出来看（手动配对的那份优先，其次磁盘缓存，都没有才联网）。
+/// 只读预览，不带「用这份」——这里的语义是「核对」，不是「替换」。
+- (void)lf_showCurrentLyrics {
+    NSString *title = _record[@"title"];
+    NSString *artist = _record[@"artist"];
+    if (![title isKindOfClass:[NSString class]] || !title.length) return;
+
+    _actionStatus = @"正在读这份歌词…";
+    [_table reloadData];
+
+    __weak typeof(self) weakSelf = self;
+    [[LFLyricFetcher shared] fetchLyricsForTitle:title
+                                          artist:[artist isKindOfClass:[NSString class]] ? artist : @""
+                                        duration:0
+                                      completion:^(LFLyricTrack *track, NSError *error) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        if (!track.lines.count) {
+            s->_actionStatus = @"这份读不出来，可能还没缓存，回锁屏播几秒再来。";
+            [s->_table reloadData];
+            return;
+        }
+        s->_actionStatus = nil;
+        LFPPreviewController *p = [[LFPPreviewController alloc] initWithTitle:@"当前这份歌词"
+                                                                        text:LFPreviewText(track)
+                                                                   saveTitle:nil
+                                                                      onSave:nil];
+        [s.navigationController pushViewController:p animated:YES];
+        [s->_table reloadData];
+    }];
 }
 
 - (void)lf_refetchCurrent {
@@ -668,7 +705,7 @@ static NSString *LFPreviewText(LFLyricTrack *track) {
         [s appendFormat:@"%02ld:%02ld  %@", (long)(total / 60), (long)(total % 60), line.text];
         if (line.translation.length) [s appendFormat:@"\n        %@", line.translation];
         [s appendString:@"\n"];
-        if (++i >= 80) { [s appendString:@"……\n（只显示前 80 行）"]; break; }
+        if (++i >= 150) { [s appendString:@"……\n（只显示前 150 行）"]; break; }
     }
     return s.length ? s : @"（没有歌词）";
 }
