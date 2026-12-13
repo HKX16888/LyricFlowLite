@@ -427,10 +427,9 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         // 有些 App 上报时会漏字段（artist 空一拍、duration 0 一拍）：
         // 只要封面还是同一张，就沿用上一次的值，免得身份抖一下就被当成切歌。
         BOOL sameArtwork = (stamp != 0 && stamp == s.artworkStamp);
-        if (sameArtwork) {
-            if (!artist.length && s.currentArtist.length) artist = s.currentArtist;
-            if (duration <= 0.5 && s.currentDuration > 0.5) duration = s.currentDuration;
-        }
+        if (sameArtwork && !artist.length && s.currentArtist.length) artist = s.currentArtist;
+        // duration 报 0 只代表「这次没报」，不是真的 0 秒：沿用上一次，别让身份抖一下
+        if (duration <= 0.5 && s.currentDuration > 0.5) duration = s.currentDuration;
         NSString *ident = [NSString stringWithFormat:@"%@|%.0f|%lu",
                            artist, MAX(0.0, duration), (unsigned long)stamp];
         BOOL weakIdentity = (artist.length == 0 && duration <= 0.5 && stamp == 0);
@@ -447,7 +446,8 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
             sameSong = YES;
             s.songID = ident;
         }
-        if (!sameSong && !elapsedBack && rapidRotation) {
+        if (!sameSong && !elapsedBack && rapidRotation &&
+            s.currentDuration > 5.0 && fabs(duration - s.currentDuration) <= 1.5) {
             sameSong = YES;
             s.songID = ident;
         }
