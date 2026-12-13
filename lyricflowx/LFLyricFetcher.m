@@ -748,8 +748,8 @@ static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
 
 + (NSDictionary *)nowPlayingRecord {
     @try {
-        id d = [NSDictionary dictionaryWithContentsOfFile:[self nowPlayingFilePath]];
-        return [d isKindOfClass:[NSDictionary class]] && d.count ? d : nil;
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[self nowPlayingFilePath]];
+        return ([d isKindOfClass:[NSDictionary class]] && d.count) ? d : nil;
     } @catch (__unused NSException *e) {
         return nil;
     }
