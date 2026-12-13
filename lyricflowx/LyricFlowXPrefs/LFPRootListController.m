@@ -147,7 +147,7 @@ static CGFloat LFFloatFor(id v, CGFloat fallback) {
 }
 
 - (NSString *)lf_versionString {
-    NSString *v = [[NSBundle bundleForClass:[self class]] objectForKey:@"CFBundleShortVersionString"];
+    NSString *v = [[NSBundle bundleForClass:[self class]] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if (![v isKindOfClass:[NSString class]] || !v.length) v = @"3.6.22";
     return [NSString stringWithFormat:@"v%@", v];
 }
