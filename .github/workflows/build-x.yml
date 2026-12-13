@@ -44,14 +44,7 @@ jobs:
         run: |
           cd lyricflowx
           make clean
-          set -o pipefail
-          make package FINALPACKAGE=1 messages=yes 2>&1 | tee /tmp/lfx_build.log || true
-          rc=0
-          if grep -q "make\[.*\]: \*\*\*" /tmp/lfx_build.log || ! grep -q "\.deb" /tmp/lfx_build.log; then rc=1; fi
-          grep -n "error:" /tmp/lfx_build.log | head -20 | while IFS= read -r line; do
-            echo "::error::${line}"
-          done
-          exit $rc
+          make package FINALPACKAGE=1 messages=yes
 
       - name: Upload deb
         uses: actions/upload-artifact@v4

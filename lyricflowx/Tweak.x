@@ -436,11 +436,23 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
         NSTimeInterval est = [s estimatedElapsed];
         BOOL elapsedBack = ([elNum isKindOfClass:[NSNumber class]] && s.hasBase &&
                             elNum.doubleValue + 2.0 < est);
+        BOOL titleChanged = ![title isEqualToString:(s.currentTitle ?: @"")] ||
+                            ![artist isEqualToString:(s.currentArtist ?: @"")];
+
+        // 记录最近的标题变化时刻。一首歌里几秒换一次标题，只可能是「把歌词写进标题」，
+        // 不可能是真的切歌 —— 这条兜底在 App 连歌手/时长一起改、身份对不上时也能救回来。
+        NSTimeInterval nowC = CACurrentMediaTime();
+        if (!s.flipTimes) s.flipTimes = [NSMutableArray array];
+        while (s.flipTimes.count && nowC - s.flipTimes.firstObject.doubleValue > 45.0) {
+            [s.flipTimes removeObjectAtIndex:0];
+        }
+        if (titleChanged) [s.flipTimes addObject:@(nowC)];
+        BOOL rapidRotation = (s.flipTimes.count >= 5);
+
         BOOL sameSong = (s.songID.length && [ident isEqualToString:s.songID] &&
                          !weakIdentity && !elapsedBack);
         // 更硬的一条：同一张封面 + 时长几乎一致，就算 App 连歌手字段也一起改（少数播放器
         // 会把「歌词 - 歌手」整串塞进 now playing），也仍判定为同一首。
-        // 否则每换一句都会清屏重取，表现就是「一直在闪、一直不是这首歌」。
         if (!sameSong && !elapsedBack && stamp != 0 && stamp == s.artworkStamp &&
             s.currentDuration > 5.0 && fabs(duration - s.currentDuration) <= 1.5) {
             sameSong = YES;
@@ -462,18 +474,6 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
             s.currentDuration = duration;
             sameSong = YES;
         }
-        BOOL titleChanged = ![title isEqualToString:(s.currentTitle ?: @"")] ||
-                            ![artist isEqualToString:(s.currentArtist ?: @"")];
-
-        // 记录最近的标题变化时刻。一首歌里几秒换一次标题，只可能是「把歌词写进标题」，
-        // 不可能是真的切歌 —— 这条兜底在 App 连歌手/时长一起改、身份对不上时也能救回来。
-        NSTimeInterval nowC = CACurrentMediaTime();
-        if (!s.flipTimes) s.flipTimes = [NSMutableArray array];
-        while (s.flipTimes.count && nowC - s.flipTimes.firstObject.doubleValue > 45.0) {
-            [s.flipTimes removeObjectAtIndex:0];
-        }
-        if (titleChanged) [s.flipTimes addObject:@(nowC)];
-        BOOL rapidRotation = (s.flipTimes.count >= 5);
 
         if (!sameSong) {
             // ---------- 真·切歌 ----------
