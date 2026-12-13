@@ -4,6 +4,8 @@
 #import <notify.h>
 #import "LFPChoiceListView.h"
 #import "LFPRefCell.h"
+#import "LFPNowPlayingController.h"
+#import "../LFLyricFetcher.h"
 
 static NSString * const kLFDomain = @"com.danny.lyricflowx";
 
@@ -294,6 +296,13 @@ static CGFloat LFFloatFor(id v, CGFloat fallback) {
         if (v < 0 || v > 4) v = 0;
         return LFFontFamilyShortTitles()[v];
     }
+    if ([action isEqualToString:@"showMatchedLyrics"]) {
+        // 锁屏插件每次取词完会把「这份是哪来的」写进共享文件，这里直接读，
+        // 所以显示的就是锁屏上真正在用的那份，不是重新猜出来的。
+        NSDictionary *rec = [LFLyricFetcher nowPlayingRecord];
+        NSString *src = [rec[@"source"] isKindOfClass:[NSString class]] ? rec[@"source"] : nil;
+        return src.length ? src : @"未匹配";
+    }
     if ([action isEqualToString:@"pickFontWeight"]) {
         NSInteger raw = [self integerPreferenceForKey:@"lyricFontWeight" fallback:600];
         NSInteger idx = (NSInteger)[LFFontWeightValues() indexOfObject:@(raw)];
@@ -347,6 +356,8 @@ static CGFloat LFFloatFor(id v, CGFloat fallback) {
             [self pickFontWeight:spec];
         } else if ([action isEqualToString:@"showTrace"]) {
             [self showTrace];
+        } else if ([action isEqualToString:@"showMatchedLyrics"]) {
+            [self showMatchedLyrics];
         } else {
             handled = NO;
         }
@@ -420,6 +431,18 @@ static CGFloat LFFloatFor(id v, CGFloat fallback) {
     }];
     [nav pushViewController:list animated:YES];
 }
+
+#pragma mark - 当前歌词 / 手动配对
+
+- (void)showMatchedLyrics {
+    UINavigationController *nav = self.navigationController;
+    if (!nav) return;
+    if (nav.topViewController != self) return;   // action 被连发两次时别叠两层
+    LFPNowPlayingController *page = [[LFPNowPlayingController alloc] init];
+    [nav pushViewController:page animated:YES];
+}
+
+- (void)showMatchedLyrics:(PSSpecifier *)spec { [self showMatchedLyrics]; }
 
 #pragma mark - 崩溃现场
 

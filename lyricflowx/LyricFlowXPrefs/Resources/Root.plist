@@ -35,6 +35,27 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>歌词匹配</string>
+			<key>footerText</key>
+			<string>歌词按歌名和歌手从三个曲库自动找；找不到或配错了，点进去自己挑一份，挑过之后这首歌就固定用你选的那份。</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>showMatchedLyrics</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>label</key>
+			<string>当前匹配的歌词</string>
+			<key>lfKind</key>
+			<string>link</string>
+			<key>lfSubtitle</key>
+			<string>用的是哪一份，配错了自己换</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>外观与排版</string>
 			<key>footerText</key>
 			<string>三种排版随时换；字体和粗细改完立刻生效，不用注销。</string>

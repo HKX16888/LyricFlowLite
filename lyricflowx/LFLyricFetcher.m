@@ -2,11 +2,47 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 
+/// 插件的「数据目录」：歌词缓存、手动配对、当前匹配记录都放这儿。
+/// 设置面板（跑在设置进程里）和锁屏插件（跑在 SpringBoard 里）靠这几个文件对话 ——
+/// 两边是不同进程，没有共享内存，落盘是最省事也最不会互相拖死的办法。
+static NSString * const LFLyricSupportDir    = @"/var/mobile/Library/Caches/LyricFlowLite";
+/// 跨进程共享的两份文件放 Preferences 目录：设置（跑在设置进程里）的沙盒
+/// 只保证能读这条路径，Caches 那边不保证。文件名带点开头，cfprefsd 不会把它
+/// 当成一个偏好域去接管，避免「写进去读了还是旧值」。
+static NSString * const LFShareDir           = @"/var/mobile/Library/Preferences";
+static NSString * const LFOverrideFileName   = @".lfx_overrides.plist";
+static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
+
 @interface LFLyricFetcher ()
 - (void)rawSearchWithTitle:(NSString *)title artist:(NSString *)artist
                 completion:(LFLyricFetchCompletion)completion;
 + (NSString *)cleanedTitle:(NSString *)title;
 + (NSString *)cleanedArtist:(NSString *)artist;
+
+- (void)searchLRCLIBCandidates:(NSString *)title artist:(NSString *)artist
+                    completion:(LFCandidateListHandler)completion;
+- (void)searchNetEaseCandidates:(NSString *)title artist:(NSString *)artist
+                     completion:(LFCandidateListHandler)completion;
+- (void)searchQQCandidates:(NSString *)title artist:(NSString *)artist
+                completion:(LFCandidateListHandler)completion;
+
+- (void)netEaseLyricForId:(NSNumber *)songId title:(NSString *)title artist:(NSString *)artist
+               completion:(LFLyricFetchCompletion)completion;
+- (void)qqLyricForMid:(NSString *)mid title:(NSString *)title artist:(NSString *)artist
+           completion:(LFLyricFetchCompletion)completion;
+
+- (void)tagTrack:(LFLyricTrack *)track source:(NSString *)source title:(id)title artist:(id)artist;
+- (void)mergeTranslation:(NSString *)tlrc intoTrack:(LFLyricTrack *)track;
+- (void)GET:(NSString *)url headers:(NSDictionary *)headers handler:(void (^)(id json, NSError *err))handler;
+- (NSString *)urlEncode:(NSString *)s;
+- (NSString *)safeString:(id)v;
+- (NSString *)cachePathForKey:(NSString *)key;
+- (void)saveCache:(LFLyricTrack *)track forKey:(NSString *)key;
+- (LFLyricTrack *)loadCacheForKey:(NSString *)key;
++ (NSString *)netEaseSongName:(NSDictionary *)song;
++ (NSString *)netEaseArtistName:(NSDictionary *)song;
++ (NSString *)qqSongName:(NSDictionary *)song;
++ (NSString *)qqSingerName:(NSDictionary *)song;
 @end
 
 @implementation LFLyricFetcher {
@@ -23,6 +59,7 @@
 - (instancetype)init {
     if ((self = [super init])) {
         _memoryCache = [[NSCache alloc] init];
+        _memoryCache.countLimit = 24;
     }
     return self;
 }
@@ -66,14 +103,30 @@
                    duration:(NSTimeInterval)duration
                  completion:(LFLyricFetchCompletion)completion {
     if (!title.length) {
-        if (completion) completion(nil, [NSError errorWithDomain:@"LF" code:-1 userInfo:@{NSLocalizedDescriptionKey:@"无标题"}]);
+        if (completion) completion(nil, [NSError errorWithDomain:@"LF" code:-1
+                                                        userInfo:@{NSLocalizedDescriptionKey: @"无标题"}]);
         return;
     }
-    NSString *trackKey = [self trackKeyForTitle:title artist:artist];
+    NSString *trackKey = [LFLyricFetcher trackKeyForTitle:title artist:artist];
+
+    // 0. 手动配对优先。用户既然亲手挑过一次，就永远不该再被自动匹配盖掉 ——
+    //    所以这一步放在缓存前面，连自动缓存都要让路。
+    NSDictionary *ov = [LFLyricFetcher overrideForTrackKey:trackKey];
+    if (ov) {
+        LFLyricTrack *manual = [LFLyricFetcher trackFromDictionary:ov[@"track"]];
+        if (manual.lines.count) {
+            manual.sourceName = @"手动配对";
+            manual.sourceTitle = ov[@"title"];
+            manual.sourceArtist = ov[@"artist"];
+            if (completion) completion(manual, nil);
+            return;
+        }
+    }
 
     // 1. 本地缓存
     LFLyricTrack *cached = [self loadCacheForKey:trackKey];
     if (cached) {
+        cached.sourceName = @"本地缓存";
         if (completion) completion(cached, nil);
         return;
     }
@@ -81,6 +134,7 @@
     // 2. 内存缓存
     LFLyricTrack *mem = [_memoryCache objectForKey:trackKey];
     if (mem) {
+        mem.sourceName = mem.sourceName.length ? mem.sourceName : @"本次会话缓存";
         if (completion) completion(mem, nil);
         return;
     }
@@ -191,6 +245,7 @@
         NSString *plain = json[@"plainLyrics"];
         NSString *raw = lyric.length ? lyric : plain;
         LFLyricTrack *track = raw.length ? [LFLyricParser parse:raw] : nil;
+        [self tagTrack:track source:@"LRCLIB" title:json[@"trackName"] artist:json[@"artistName"]];
         if (completion) completion(track, nil);
     }];
 }
@@ -204,12 +259,19 @@
         if (err || ![json isKindOfClass:[NSDictionary class]]) { if (completion) completion(nil, err); return; }
         NSArray *songs = json[@"result"][@"songs"];
         if (![songs isKindOfClass:[NSArray class]] || !songs.count) { if (completion) completion(nil, nil); return; }
-        NSNumber *songId = songs[0][@"id"];
-        [self netEaseLyricForId:songId completion:completion];
+        NSDictionary *song = [songs[0] isKindOfClass:[NSDictionary class]] ? songs[0] : nil;
+        NSNumber *songId = song[@"id"];
+        if (![songId isKindOfClass:[NSNumber class]]) songId = nil;
+        if (!songId) { if (completion) completion(nil, nil); return; }
+        [self netEaseLyricForId:songId
+                          title:[LFLyricFetcher netEaseSongName:song]
+                         artist:[LFLyricFetcher netEaseArtistName:song]
+                     completion:completion];
     }];
 }
 
-- (void)netEaseLyricForId:(NSNumber *)songId completion:(LFLyricFetchCompletion)completion {
+- (void)netEaseLyricForId:(NSNumber *)songId title:(NSString *)title artist:(NSString *)artist
+               completion:(LFLyricFetchCompletion)completion {
     NSString *url = [NSString stringWithFormat:@"https://music.163.com/api/song/lyric?id=%@&lv=1&kv=1&tv=-1", songId];
     [self GET:url headers:@{@"User-Agent": @"Mozilla/5.0"} handler:^(id json, NSError *err) {
         if (err || ![json isKindOfClass:[NSDictionary class]]) { if (completion) completion(nil, err); return; }
@@ -219,6 +281,7 @@
         if (track && tlrc.length) {
             [self mergeTranslation:tlrc intoTrack:track];
         }
+        [self tagTrack:track source:@"网易云" title:title artist:artist];
         if (completion) completion(track, nil);
     }];
 }
@@ -232,12 +295,18 @@
         if (err || ![json isKindOfClass:[NSDictionary class]]) { if (completion) completion(nil, err); return; }
         NSArray *list = json[@"data"][@"song"][@"list"];
         if (![list isKindOfClass:[NSArray class]] || !list.count) { if (completion) completion(nil, nil); return; }
-        NSString *mid = list[0][@"songmid"];
-        [self qqLyricForMid:mid completion:completion];
+        NSDictionary *song = [list[0] isKindOfClass:[NSDictionary class]] ? list[0] : nil;
+        NSString *mid = song[@"songmid"];
+        if (![mid isKindOfClass:[NSString class]] || !mid.length) { if (completion) completion(nil, nil); return; }
+        [self qqLyricForMid:mid
+                      title:[LFLyricFetcher qqSongName:song]
+                     artist:[LFLyricFetcher qqSingerName:song]
+                 completion:completion];
     }];
 }
 
-- (void)qqLyricForMid:(NSString *)mid completion:(LFLyricFetchCompletion)completion {
+- (void)qqLyricForMid:(NSString *)mid title:(NSString *)title artist:(NSString *)artist
+           completion:(LFLyricFetchCompletion)completion {
     NSString *url = [NSString stringWithFormat:@"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%@&format=json&nobase64=1", mid];
     [self GET:url headers:@{@"Referer": @"https://y.qq.com", @"User-Agent": @"Mozilla/5.0"} handler:^(id json, NSError *err) {
         if (err || ![json isKindOfClass:[NSDictionary class]]) { if (completion) completion(nil, err); return; }
@@ -246,8 +315,53 @@
         // QQ 返回的可能是 base64 或 JSON 包装的逐字，这里兼容纯文本 LRC
         LFLyricTrack *track = lrc.length ? [LFLyricParser parse:lrc] : nil;
         if (track && trans.length) [self mergeTranslation:trans intoTrack:track];
+        [self tagTrack:track source:@"QQ音乐" title:title artist:artist];
         if (completion) completion(track, nil);
     }];
+}
+
+#pragma mark - 来源标记
+
+- (void)tagTrack:(LFLyricTrack *)track source:(NSString *)source
+           title:(id)title artist:(id)artist {
+    if (![track isKindOfClass:[LFLyricTrack class]]) return;
+    track.sourceName = source;
+    if ([title isKindOfClass:[NSString class]] && [title length]) track.sourceTitle = title;
+    if ([artist isKindOfClass:[NSString class]] && [artist length]) track.sourceArtist = artist;
+}
+
++ (NSString *)netEaseSongName:(NSDictionary *)song {
+    id n = song[@"name"];
+    return [n isKindOfClass:[NSString class]] ? n : nil;
+}
+
++ (NSString *)netEaseArtistName:(NSDictionary *)song {
+    id arr = song[@"artists"];
+    if (![arr isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSDictionary *a in arr) {
+        id n = [a isKindOfClass:[NSDictionary class]] ? a[@"name"] : nil;
+        if ([n isKindOfClass:[NSString class]] && [n length]) [names addObject:n];
+        if (names.count >= 3) break;
+    }
+    return names.count ? [names componentsJoinedByString:@"/"] : nil;
+}
+
++ (NSString *)qqSongName:(NSDictionary *)song {
+    id n = song[@"songname"] ?: song[@"title"];
+    return [n isKindOfClass:[NSString class]] ? n : nil;
+}
+
++ (NSString *)qqSingerName:(NSDictionary *)song {
+    id arr = song[@"singer"];
+    if (![arr isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSDictionary *a in arr) {
+        id n = [a isKindOfClass:[NSDictionary class]] ? a[@"name"] : nil;
+        if ([n isKindOfClass:[NSString class]] && [n length]) [names addObject:n];
+        if (names.count >= 3) break;
+    }
+    return names.count ? [names componentsJoinedByString:@"/"] : nil;
 }
 
 #pragma mark - 翻译合并（按时间对齐）
@@ -308,7 +422,7 @@
     if (![s isKindOfClass:[NSString class]] || !s.length) return @"";
     // 只保留 RFC 3986 的 unreserved 字符。
     // 之前用 URLQueryAllowedCharacterSet，它把 & = + ? / # 都当合法字符放过，
-    // 于是《AC/DC》《A&B》《1+1》这类歌名会把 query 截断或改写，三个歌词源全部搜不到 —— 
+    // 于是《AC/DC》《A&B》《1+1》这类歌名会把 query 截断或改写，三个歌词源全部搜不到 ——
     // 表现就是「这首歌永远没歌词」，然后每 3 秒重试一次，白烧 CPU 和电。
     static NSCharacterSet *keep = nil;
     static dispatch_once_t once;
@@ -319,15 +433,332 @@
     return [s stringByAddingPercentEncodingWithAllowedCharacters:keep] ?: @"";
 }
 
-#pragma mark - 缓存
+#pragma mark - 候选搜索（手动配对）
 
-- (NSString *)trackKeyForTitle:(NSString *)title artist:(NSString *)artist {
-    return [NSString stringWithFormat:@"%@_%@", title, artist ?: @""];
+- (void)searchCandidatesForTitle:(NSString *)title
+                          artist:(NSString *)artist
+                      completion:(LFCandidateListHandler)completion {
+    if (!completion) return;
+    NSString *t = [title isKindOfClass:[NSString class]] ? title : @"";
+    NSString *a = [artist isKindOfClass:[NSString class]] ? artist : @"";
+    if (!t.length) { completion(@[]); return; }
+
+    NSMutableArray *bag = [NSMutableArray array];
+    NSLock *lock = [[NSLock alloc] init];
+    __block BOOL delivered = NO;
+    __block NSInteger pending = 3;
+
+    void (^maybeDeliver)(void) = ^{
+        [lock lock];
+        BOOL go = (!delivered && pending <= 0);
+        NSArray *snap = go ? [bag copy] : nil;
+        if (go) delivered = YES;
+        [lock unlock];
+        if (go) dispatch_async(dispatch_get_main_queue(), ^{ completion(snap ?: @[]); });
+    };
+
+    void (^collect)(NSArray *) = ^(NSArray *items) {
+        [lock lock];
+        if ([items isKindOfClass:[NSArray class]] && items.count) [bag addObjectsFromArray:items];
+        if (pending > 0) pending -= 1;
+        [lock unlock];
+        maybeDeliver();
+    };
+
+    // 兜底：任何一个源挂住，12 秒后也有结果可看（已经回来的那几条照样能用）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [lock lock];
+        BOOL go = !delivered;
+        NSArray *snap = go ? [bag copy] : nil;
+        if (go) delivered = YES;
+        [lock unlock];
+        if (go) completion(snap ?: @[]);
+    });
+
+    [self searchLRCLIBCandidates:t artist:a completion:collect];
+    [self searchNetEaseCandidates:t artist:a completion:collect];
+    [self searchQQCandidates:t artist:a completion:collect];
 }
 
+- (void)searchLRCLIBCandidates:(NSString *)title artist:(NSString *)artist
+                    completion:(LFCandidateListHandler)completion {
+    NSString *url = [NSString stringWithFormat:@"https://lrclib.net/api/search?track_name=%@&artist_name=%@",
+                     [self urlEncode:title], [self urlEncode:artist]];
+    [self GET:url headers:@{@"User-Agent": @"LyricFlowLite/2.0"} handler:^(id json, NSError *err) {
+        NSMutableArray *out = [NSMutableArray array];
+        if ([json isKindOfClass:[NSArray class]]) {
+            for (id o in (NSArray *)json) {
+                if (![o isKindOfClass:[NSDictionary class]]) continue;
+                NSString *raw = o[@"syncedLyrics"];
+                if (![raw isKindOfClass:[NSString class]] || !raw.length) raw = o[@"plainLyrics"];
+                if (![raw isKindOfClass:[NSString class]] || !raw.length) continue;
+                NSDictionary *c = @{@"source": @"LRCLIB",
+                                    @"title": [self safeString:o[@"trackName"]],
+                                    @"artist": [self safeString:o[@"artistName"]],
+                                    @"duration": [o[@"duration"] isKindOfClass:[NSNumber class]] ? o[@"duration"] : @0,
+                                    @"ident": [self safeString:o[@"id"]],
+                                    @"lrc": raw};
+                [out addObject:c];
+                if (out.count >= 5) break;
+            }
+        }
+        if (completion) completion(out);
+    }];
+}
+
+- (void)searchNetEaseCandidates:(NSString *)title artist:(NSString *)artist
+                     completion:(LFCandidateListHandler)completion {
+    NSString *url = [NSString stringWithFormat:@"https://music.163.com/api/search/get/web?s=%@&type=1&offset=0&total=true&limit=8",
+                     [self urlEncode:[NSString stringWithFormat:@"%@ %@", title, artist]]];
+    [self GET:url headers:@{@"User-Agent": @"Mozilla/5.0"} handler:^(id json, NSError *err) {
+        NSMutableArray *out = [NSMutableArray array];
+        NSArray *songs = nil;
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            id r = json[@"result"];
+            if ([r isKindOfClass:[NSDictionary class]]) {
+                id s = r[@"songs"];
+                if ([s isKindOfClass:[NSArray class]]) songs = s;
+            }
+        }
+        if ([songs isKindOfClass:[NSArray class]]) {
+            for (id o in songs) {
+                if (![o isKindOfClass:[NSDictionary class]]) continue;
+                NSNumber *sid = o[@"id"];
+                if (![sid isKindOfClass:[NSNumber class]]) continue;
+                NSNumber *ms = [o[@"duration"] isKindOfClass:[NSNumber class]] ? o[@"duration"] : @0;
+                NSString *name = [LFLyricFetcher netEaseSongName:o];
+                NSString *singer = [LFLyricFetcher netEaseArtistName:o];
+                if (!name.length) continue;
+                [out addObject:@{@"source": @"网易云",
+                                 @"title": name,
+                                 @"artist": singer ?: @"",
+                                 @"duration": @(ms.doubleValue / 1000.0),
+                                 @"ident": sid.stringValue}];
+                if (out.count >= 5) break;
+            }
+        }
+        if (completion) completion(out);
+    }];
+}
+
+- (void)searchQQCandidates:(NSString *)title artist:(NSString *)artist
+                completion:(LFCandidateListHandler)completion {
+    NSString *url = [NSString stringWithFormat:@"https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=8&w=%@&format=json",
+                     [self urlEncode:[NSString stringWithFormat:@"%@ %@", title, artist]]];
+    [self GET:url headers:@{@"Referer": @"https://y.qq.com", @"User-Agent": @"Mozilla/5.0"} handler:^(id json, NSError *err) {
+        NSMutableArray *out = [NSMutableArray array];
+        NSArray *list = nil;
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            id data = json[@"data"];
+            if ([data isKindOfClass:[NSDictionary class]]) {
+                id song = data[@"song"];
+                if ([song isKindOfClass:[NSDictionary class]]) {
+                    id l = song[@"list"];
+                    if ([l isKindOfClass:[NSArray class]]) list = l;
+                }
+            }
+        }
+        if ([list isKindOfClass:[NSArray class]]) {
+            for (id o in list) {
+                if (![o isKindOfClass:[NSDictionary class]]) continue;
+                NSString *mid = o[@"songmid"];
+                if (![mid isKindOfClass:[NSString class]] || !mid.length) continue;
+                NSString *name = [LFLyricFetcher qqSongName:o];
+                if (!name.length) continue;
+                NSNumber *interval = [o[@"interval"] isKindOfClass:[NSNumber class]] ? o[@"interval"] : @0;
+                [out addObject:@{@"source": @"QQ音乐",
+                                 @"title": name,
+                                 @"artist": [LFLyricFetcher qqSingerName:o] ?: @"",
+                                 @"duration": interval,
+                                 @"ident": mid}];
+                if (out.count >= 5) break;
+            }
+        }
+        if (completion) completion(out);
+    }];
+}
+
+- (NSString *)safeString:(id)v {
+    if ([v isKindOfClass:[NSString class]]) return v;
+    if ([v isKindOfClass:[NSNumber class]]) return [v description];
+    return @"";
+}
+
+- (void)fetchTrackForCandidate:(NSDictionary *)candidate
+                    completion:(LFCandidateTrackHandler)completion {
+    if (!completion) return;
+    if (![candidate isKindOfClass:[NSDictionary class]]) { completion(nil, nil); return; }
+
+    NSString *source = candidate[@"source"];
+    NSString *ident  = candidate[@"ident"];
+    NSString *lrc    = candidate[@"lrc"];
+    NSString *title  = candidate[@"title"];
+    NSString *artist = candidate[@"artist"];
+
+    void (^apply)(LFLyricTrack *) = ^(LFLyricTrack *t) {
+        if (![t isKindOfClass:[LFLyricTrack class]] || !t.lines.count) { completion(nil, nil); return; }
+        t.sourceName = source;
+        t.sourceTitle = title;
+        t.sourceArtist = artist;
+        completion(t, nil);
+    };
+
+    // LRCLIB 的搜索结果里已经带着歌词正文，不用再请求一次
+    if ([lrc isKindOfClass:[NSString class]] && lrc.length) {
+        apply([LFLyricParser parse:lrc]);
+        return;
+    }
+    if ([source isEqualToString:@"网易云"] && ident.length) {
+        [self netEaseLyricForId:@([ident longLongValue]) title:title artist:artist
+                     completion:^(LFLyricTrack *t, NSError *e) { apply(t); }];
+        return;
+    }
+    if ([source isEqualToString:@"QQ音乐"] && ident.length) {
+        [self qqLyricForMid:ident title:title artist:artist
+                 completion:^(LFLyricTrack *t, NSError *e) { apply(t); }];
+        return;
+    }
+    completion(nil, nil);
+}
+
+#pragma mark - 手动配对存取
+
++ (NSString *)supportDirectory {
+    static NSString *dir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSFileManager defaultManager] createDirectoryAtPath:LFLyricSupportDir
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        dir = LFLyricSupportDir;
+    });
+    return dir;
+}
+
++ (NSString *)overridesFilePath {
+    return [LFShareDir stringByAppendingPathComponent:LFOverrideFileName];
+}
+
++ (NSString *)nowPlayingFilePath {
+    return [LFShareDir stringByAppendingPathComponent:LFNowPlayingFileName];
+}
+
++ (NSString *)trackKeyForTitle:(NSString *)title artist:(NSString *)artist {
+    // 缓存文件、手动配对、设置面板三处都调这一个 —— 之前偏移按「歌手 - 歌名」、
+    // 缓存按「歌名_歌手」，两套拼法各写各的，改一处另一处就对不上。
+    return [NSString stringWithFormat:@"%@_%@", title ?: @"", artist ?: @""];
+}
+
++ (NSDictionary<NSString *, NSDictionary *> *)overrides {
+    id d = [NSDictionary dictionaryWithContentsOfFile:[self overridesFilePath]];
+    return [d isKindOfClass:[NSDictionary class]] ? d : @{};
+}
+
++ (NSDictionary *)overrideForTrackKey:(NSString *)key {
+    if (!key.length) return nil;
+    id d = [self overrides][key];
+    return [d isKindOfClass:[NSDictionary class]] ? d : nil;
+}
+
++ (BOOL)saveOverrideTrack:(LFLyricTrack *)track from:(NSString *)from forTrackKey:(NSString *)key
+                    title:(NSString *)title artist:(NSString *)artist {
+    if (![track isKindOfClass:[LFLyricTrack class]] || !track.lines.count || !key.length) return NO;
+    NSDictionary *payload = [self dictionaryForTrack:track];
+    if (!payload) return NO;
+
+    NSMutableDictionary *all = [[self overrides] mutableCopy] ?: [NSMutableDictionary dictionary];
+    all[key] = @{@"track": payload,
+                 @"from": from ?: track.sourceName ?: @"",
+                 @"title": title ?: track.sourceTitle ?: @"",
+                 @"artist": artist ?: track.sourceArtist ?: @"",
+                 @"time": @([[NSDate date] timeIntervalSince1970])};
+    BOOL ok = [all writeToFile:[self overridesFilePath] atomically:YES];
+    if (!ok) {
+        NSLog(@"[LyricFlowX] 手动配对写入失败: %@", [self overridesFilePath]);
+        return NO;
+    }
+    // 自动缓存作废，否则下次取词还是先命中旧的那份
+    [[self shared] removeCacheForTitle:title artist:artist];
+    [self clearMemoryCache];
+    return YES;
+}
+
++ (BOOL)removeOverrideForTrackKey:(NSString *)key {
+    if (!key.length) return NO;
+    NSMutableDictionary *all = [[self overrides] mutableCopy];
+    if (!all[key]) return NO;
+    [all removeObjectForKey:key];
+    BOOL ok = [all writeToFile:[self overridesFilePath] atomically:YES];
+    [self clearMemoryCache];
+    return ok;
+}
+
++ (NSDictionary *)dictionaryForTrack:(LFLyricTrack *)track {
+    if (![track isKindOfClass:[LFLyricTrack class]] || !track.lines.count) return nil;
+    NSMutableArray *arr = [NSMutableArray array];
+    for (LFLyricLine *l in track.lines) {
+        if (![l isKindOfClass:[LFLyricLine class]]) continue;
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        d[@"t"] = @(l.time);
+        d[@"x"] = l.text ?: @"";
+        if (l.translation.length) d[@"tr"] = l.translation;
+        [arr addObject:d];
+        if (arr.count >= 3000) break;   // 极端长的逐字稿，别把 plist 写爆
+    }
+    if (!arr.count) return nil;
+    return @{@"lines": arr};
+}
+
++ (LFLyricTrack *)trackFromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    NSArray *arr = dict[@"lines"];
+    if (![arr isKindOfClass:[NSArray class]] || !arr.count) return nil;
+
+    NSMutableArray *lines = [NSMutableArray array];
+    for (id item in arr) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *item2 = item;
+        LFLyricLine *line = [[LFLyricLine alloc] init];
+        NSNumber *t = item2[@"t"];
+        line.time = [t isKindOfClass:[NSNumber class]] ? t.doubleValue : 0;
+        NSString *x = item2[@"x"];
+        line.text = [x isKindOfClass:[NSString class]] ? x : @"";
+        NSString *tr = item2[@"tr"];
+        if ([tr isKindOfClass:[NSString class]] && tr.length) line.translation = tr;
+        line.words = @[];
+        if (line.text.length) [lines addObject:line];
+    }
+    if (!lines.count) return nil;
+
+    LFLyricTrack *track = [[LFLyricTrack alloc] init];
+    track.lines = lines;
+    return track;
+}
+
+#pragma mark - 当前匹配记录
+
++ (void)recordNowPlaying:(NSDictionary *)record {
+    if (![record isKindOfClass:[NSDictionary class]] || !record.count) return;
+    @try {
+        [record writeToFile:[self nowPlayingFilePath] atomically:YES];
+    } @catch (NSException *e) {
+        NSLog(@"[LyricFlowX] 写匹配记录失败: %@", e);
+    }
+}
+
++ (NSDictionary *)nowPlayingRecord {
+    @try {
+        id d = [NSDictionary dictionaryWithContentsOfFile:[self nowPlayingFilePath]];
+        return [d isKindOfClass:[NSDictionary class]] && d.count ? d : nil;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+#pragma mark - 缓存
+
 - (NSString *)cachePathForKey:(NSString *)key {
-    NSString *dir = @"/var/mobile/Library/Caches/LyricFlowLite";
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dir = [LFLyricFetcher supportDirectory];
     // 歌名里带 "/"（如 "AC/DC"）会被当路径分隔符，写到一个不存在的子目录 → 缓存永远写不进去，
     // 每次播放都重新联网。统一洗成下划线。
     NSMutableString *safe = [NSMutableString string];
@@ -356,6 +787,18 @@
     NSString *p = [self cachePathForKey:key];
     NSString *raw = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
     return raw.length ? [LFLyricParser parse:raw] : nil;
+}
+
+- (void)removeCacheForTitle:(NSString *)title artist:(NSString *)artist {
+    if (!title.length) return;
+    NSString *key = [LFLyricFetcher trackKeyForTitle:title artist:artist];
+    [[NSFileManager defaultManager] removeItemAtPath:[self cachePathForKey:key] error:NULL];
+    [_memoryCache removeObjectForKey:key];
+}
+
++ (void)clearMemoryCache {
+    LFLyricFetcher *f = [self shared];
+    if (f) [f->_memoryCache removeAllObjects];
 }
 
 @end

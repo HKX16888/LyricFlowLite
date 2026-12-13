@@ -153,6 +153,38 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
     return [NSString stringWithFormat:@"%@ - %@", a.length ? a : @"未知歌手", t];
 }
 
+// ---------- 当前匹配记录 ----------
+/// 每次取词完写一条到共享目录：设置面板里「当前歌词」读的就是这份。
+///
+/// 为什么不让设置面板自己去问 MediaRemote：设置跑在设置进程里，读不到锁屏的
+/// Now Playing（那是 SpringBoard 的沙盒），而且读到了也得自己再取一次词 ——
+/// 结果跟锁屏上真正显示的那份未必一致。这里由插件在**真正铺行的那一刻**记下来，
+/// 设置里看到的就是锁屏上正在放的那份，一份都不差。
+static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval duration, LFLyricTrack *track) {
+    @try {
+        NSMutableDictionary *rec = [NSMutableDictionary dictionary];
+        rec[@"title"]    = title ?: @"";
+        rec[@"artist"]   = artist ?: @"";
+        rec[@"duration"] = @(duration);
+        rec[@"key"]      = [LFLyricFetcher trackKeyForTitle:title artist:artist];
+        NSString *source = track.sourceName;
+        rec[@"source"] = source.length ? source : (track ? @"未知来源" : @"未匹配");
+        rec[@"sourceTitle"]  = track.sourceTitle ?: @"";
+        rec[@"sourceArtist"] = track.sourceArtist ?: @"";
+        rec[@"lineCount"] = @(track.lines.count);
+
+        NSMutableArray *preview = [NSMutableArray array];
+        for (LFLyricLine *line in track.lines) {
+            if (![line isKindOfClass:[LFLyricLine class]] || !line.text.length) continue;
+            [preview addObject:line.text];
+            if (preview.count >= 6) break;
+        }
+        rec[@"preview"] = preview;
+        rec[@"time"] = @([[NSDate date] timeIntervalSince1970]);
+        [LFLyricFetcher recordNowPlaying:rec];
+    } @catch (__unused NSException *e) {}
+}
+
 // ---------- 管理器 ----------
 @interface LFManager : NSObject <LFLyricListViewDelegate>
 
@@ -193,6 +225,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 - (void)startIfNeeded;
 - (void)attachOverlayIfNeeded;
 - (void)fetchLyricsForCurrent;
+- (void)reloadLyricsAfterOverride;
 - (void)timerTickInner;
 
 /// MediaRemote 上报的 elapsed 是否「真的推进了」。
@@ -271,6 +304,16 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
     if (gMRNotifIsPlayingDidChange) {
         [nc addObserver:self selector:@selector(playingStateChanged:) name:gMRNotifIsPlayingDidChange object:nil];
     }
+
+    // 设置里换了一份歌词 / 删掉了手动配对：设置进程写不了 SpringBoard 的内存，
+    // 只能靠这条 Darwin 通知把它叫醒，清掉内存缓存再按新数据取一次。
+    static int sLyricsChangedToken = 0;
+    notify_register_dispatch("com.danny.lyricflowx/lyricsChanged",
+                             &sLyricsChangedToken, dispatch_get_main_queue(), ^(int token) {
+        @try {
+            [[LFManager shared] reloadLyricsAfterOverride];
+        } @catch (__unused NSException *e) {}
+    });
 
     __weak typeof(self) weakSelf = self;
     [LFPreferences shared].onChange = ^{
@@ -453,6 +496,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
                 if (![title isEqualToString:s.currentTitle]) return;   // 已经切歌
                 if (t.lines.count) {
                     LFTrace("fetch ok: %lu lines", (unsigned long)t.lines.count);
+                    LFRecordMatch(title, artist, duration, t);
                     LFTrace("render begin");
                     [s.overlay setLyricTrack:t];
                     LFTrace("render end");
@@ -460,6 +504,7 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
                     LFTrace("render first update ok");
                 } else {
                     LFTrace("fetch empty");
+                    LFRecordMatch(title, artist, duration, nil);
                 }
             } @catch (NSException *ex) {
                 NSLog(@"[LyricFlowX] 铺行异常（已拦下，仅清空歌词）: %@", ex);
@@ -469,6 +514,16 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
     } @catch (NSException *e) {
         NSLog(@"[LyricFlowX] fetchLyricsForCurrent 异常（已拦下）: %@", e);
     }
+}
+
+/// 设置里手动换了一份歌词 / 删掉了手动配对：清掉内存缓存，按新数据重取一遍。
+/// 不清磁盘缓存也没关系 —— 手动配对永远在缓存前面被读到。
+- (void)reloadLyricsAfterOverride {
+    [LFLyricFetcher clearMemoryCache];
+    self.lyricFetchedAt = 0;
+    if (!self.currentTitle.length) return;
+    LFTrace("override changed: refetch");
+    [self fetchLyricsForCurrent];
 }
 
 - (void)scheduleGracefulClear {

@@ -21,6 +21,14 @@ NS_ASSUME_NONNULL_BEGIN
 @interface LFLyricTrack : NSObject
 @property (nonatomic, copy) NSArray<LFLyricLine *> *lines;
 
+/// 这份歌词是哪来的：LRCLIB / 网易云 / QQ音乐 / 本地缓存 / 手动配对。
+/// 只在「取词」这一层填，解析器本身不碰 —— 它不知道也不该知道来源。
+@property (nonatomic, copy, nullable) NSString *sourceName;
+/// 曲库里那份歌词自己的歌名/歌手。上报的歌名和曲库写法常常不一样，
+/// 设置里的「当前匹配」靠这两项让用户一眼看出是不是配错了歌。
+@property (nonatomic, copy, nullable) NSString *sourceTitle;
+@property (nonatomic, copy, nullable) NSString *sourceArtist;
+
 /// 给定播放时间，返回当前应高亮的行下标（无匹配返回 NSNotFound）
 - (NSInteger)indexForTime:(NSTimeInterval)t;
 @end
