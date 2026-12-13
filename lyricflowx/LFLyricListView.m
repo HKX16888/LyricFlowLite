@@ -263,6 +263,17 @@ static const NSInteger kLFMaxRows = 500;
 /// 上一次量到的播放器卡片（weak）。判断「内容有没有被别的东西盖住」要用它当锚点。
 @property (nonatomic, weak) UIView *playerCardView;
 
+/// 锁屏主页面（CSMainPageView）。danny 2.0.3 就是靠它横向滑走的距离来判断
+/// 「相机页 / 负一屏」—— 比按类名找相机视图可靠得多。
+@property (nonatomic, weak) UIView *mainPageView;
+
+- (CGFloat)lockScreenPageShift;
+- (UIView *)lockScreenMainPageView;
+- (UIView *)touchBlocker;
+- (UIView *)commonAncestorWith:(UIView *)other;
+- (BOOL)raiseAboveBlocker:(UIView *)blocker;
+- (void)hideForCover;
+
 /// 呈现状态探测（见 probeLockScreenAway）。
 /// 校准只做一次（每次 SpringBoard 启动）：校准那次必须读到「正在呈现」，
 /// 读不到就说明这个系统版本的语义不一样，这条判据直接弃用，不硬套。
@@ -525,6 +536,7 @@ static const NSInteger kLFMaxRows = 500;
     // 锁屏被相机顶掉了就别点亮 —— 这条同时挡住切歌、取词回来的路径，
     // 不然那些路径会绕过 0.5 秒一次的心跳，歌词在相机画面上闪一下。
     if (!_lockScreenPresented) return;
+    if ([self lockScreenPageShift] > 0.10) return;   // 主页面横滑走了 = 相机页/负一屏
     if ([self probeLockScreenAway]) return;
     // 锁屏内容被藏起来了（相机 / 别的全屏界面盖着）就别点亮。
     // 切歌、取词这些路径都会走到 show，只靠 0.5 秒一次的 reassert 拦，
@@ -857,6 +869,17 @@ static BOOL LFClassLooksCamera(NSString *cls) {
 
     if (!_rows.count) return;
     if (!self.window) return;      // 已经不在任何窗口里（比如已解锁），别硬拉
+
+    // ① 相机 / 负一屏：锁屏主页面已经横着滑走了。
+    //    danny 2.0.3 从来不抢层级，靠的就是这一条 —— CSMainPageView 一横移，
+    //    整块歌词淡掉；相机页退出、主页回来，再淡回来。所以他的歌词永远不会浮在
+    //    取景框上，也不会和相机抢层级。对我们来说这比「找相机类名」稳得多：
+    //    相机不管以什么形式出现，页面总得先滑过去。
+    if ([self lockScreenPageShift] > 0.10) {
+        if (_wantVisible) [self hideForCover];
+        return;
+    }
+
     _wantVisible = YES;            // 锁屏在，就该看得见
 
     if (self.hidden) self.hidden = NO;
@@ -875,43 +898,26 @@ static BOOL LFClassLooksCamera(NSString *cls) {
     _scroll.userInteractionEnabled = YES;
     _scroll.scrollEnabled = YES;
 
-    // 层级自检：从锁屏下拉 Spotlight 搜索再回来时，系统会把播放器那套视图重新插到我们上面。
-    // 上面那层是透明的，所以歌词照样看得见，但所有触摸都被它吃掉了 ——
-    // 表现正是「能显示、点不动、也滑不动」，回桌面再拉一次控制中心触发重建才恢复。
+    // ② 层级：只在「确实被压住」时才动，而且永远不为相机动（上面已经拦住了）。
     //
-    // 但「每 0.5 秒把自己抬到最上层」正是相机那个 bug 的根源：
-    // 锁屏相机是后插进 cover sheet 的一个铺满全屏的子视图，本来就在我们上面，
-    // 我们一抬就把歌词压到取景框上，而且抬一次就一直亮着。
-    // 1.4.1 里根本没有 bringSubviewToFront（整个二进制一次都没调过），
-    // 他只在注册的时候 insertSubview:atIndex: 定好位置，相机后插进来自然盖住歌词。
-    // 所以这里改成分情况：上面是铺满全屏的交互层（相机/搜索/通知中心）就不再往上抬，
-    // 反而把自己挪到它下面；只有上面是那种不吃触摸的普通容器时才抬回来。
+    //    danny 2.0.3 的完整做法是：注册时 insert 一次，之后完全不碰层级；
+    //    他的 hitTest 在非交互状态下返回 nil（"NEVER swallow touches"），
+    //    所以透明遮罩从不吃触摸。我们保留同样的原则，只补一件事 ——
+    //    下拉搜索/通知中心收起后，系统会在我们上面留一层仍吃触摸的透明空壳，
+    //    这时用真实的 hitTest 探测出来，再把歌词抬到它上面（治「看得见点不动」）。
     UIView *host = self.superview;
-    if (host && host.subviews.lastObject != self && ![LFLyricListView hostShowsSearch:host]) {
-        NSInteger cover = [self coverLevelAboveSelf];
-        if (cover == 2) {
-            // 更上层压着整块全屏界面（跨分支的相机）：动不了层级，先收起来
-            if (_wantVisible) [self hide];
-            return;
-        }
-        if (cover == 1) {
-            UIView *blocker = [self fullScreenBlockerAboveSelf:host];
-            if (blocker) {
-                // 已经在它下面了就不用再挪，免得每个心跳都插一次
-                NSArray<UIView *> *subs = host.subviews;
-                NSUInteger bi = [subs indexOfObjectIdenticalTo:blocker];
-                NSUInteger si = [subs indexOfObjectIdenticalTo:self];
-                if (bi != NSNotFound && si != NSNotFound && si > bi) {
-                    [host insertSubview:self belowSubview:blocker];
-                }
-            }
+    if (host) {
+        UIView *below = [self remoteCoverJustBelowSelf:host];
+        if (below) {
+            // 相机预建在我们下面：钻下去，让它自然盖住歌词
+            [host insertSubview:self belowSubview:below];
         } else {
-            UIView *below = [self remoteCoverJustBelowSelf:host];
-            if (below) {
-                // 相机压在我们下面：钻到它下面去，让它真正盖住歌词
-                [host insertSubview:self belowSubview:below];
-            } else {
-                [host bringSubviewToFront:self];
+            UIView *blocker = [self touchBlocker];
+            BOOL isPlayer = (_playerCardView &&
+                             (blocker == _playerCardView ||
+                              [blocker isDescendantOfView:_playerCardView]));
+            if (blocker && !isPlayer) {
+                [self raiseAboveBlocker:blocker];
             }
         }
     }
@@ -1565,6 +1571,111 @@ static BOOL LFEffectivelyVisible(UIView *view) {
     return r;
 }
 
+#pragma mark - 相机页 / 触摸救援（对齐 danny 2.0.3）
+
+/// 锁屏主页面（CSMainPageView）。它横向滑走的距离就是「相机页 / 负一屏」的唯一铁证：
+/// 相机不管以相机 App、锁屏相机页还是别的形式出现，主页面总得先横着滑过去。
+/// 只往下走一层广度优先、最多 600 个节点，找到就缓存，避免每 0.5 秒扫一遍整棵树。
+- (UIView *)lockScreenMainPageView {
+    if (_mainPageView && _mainPageView.window) return _mainPageView;
+    UIWindow *win = self.window;
+    if (!win) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:win];
+    NSUInteger head = 0;
+    while (head < queue.count && head < 600) {
+        UIView *v = queue[head++];
+        if ([NSStringFromClass([v class]) containsString:@"MainPage"]) {
+            _mainPageView = v;
+            return v;
+        }
+        for (UIView *sub in v.subviews) {
+            if (queue.count >= 600) break;
+            [queue addObject:sub];
+        }
+    }
+    return nil;
+}
+
+/// 主页面相对屏幕横移了多少（0 = 锁屏主页，1 = 整页滑走）。
+- (CGFloat)lockScreenPageShift {
+    UIView *page = [self lockScreenMainPageView];
+    UIWindow *win = self.window;
+    if (!page || !win) return 0;
+    CGRect r = [page convertRect:page.bounds toView:win];
+    CGFloat w = win.bounds.size.width;
+    if (!isfinite(r.origin.x) || !isfinite(w) || w < 1) return 0;
+    CGFloat shift = fabs(r.origin.x) / w;
+    if (!isfinite(shift)) return 0;
+    return MIN(1.0, MAX(0.0, shift));
+}
+
+/// 触摸自检：在歌词舞台中心做一次真正的 hitTest，看那个点最后归谁。
+/// 返回 nil = 没被挡（或挡的就是我们自己）；返回别的视图 = 被它压着。
+/// 这不猜类名、不看透明度，比任何结构性推断都直接。
+- (UIView *)touchBlocker {
+    UIWindow *win = self.window;
+    UIView *probe = _viewport ?: self;
+    if (!win || !probe.window) return nil;
+    if (probe.bounds.size.width < 1 || probe.bounds.size.height < 1) return nil;
+    CGPoint p = [probe convertPoint:CGPointMake(CGRectGetMidX(probe.bounds),
+                                               CGRectGetMidY(probe.bounds))
+                            toView:win];
+    if (!CGRectContainsPoint(win.bounds, p)) return nil;
+    UIView *hit = [win hitTest:p withEvent:nil];
+    if (!hit || hit == self || [hit isDescendantOfView:self]) return nil;
+    if ([self isDescendantOfView:hit]) return nil;
+    return hit;
+}
+
+- (UIView *)commonAncestorWith:(UIView *)other {
+    if (!other) return nil;
+    NSMutableSet<UIView *> *chain = [NSMutableSet set];
+    for (UIView *v = self; v; v = v.superview) [chain addObject:v];
+    for (UIView *v = other; v; v = v.superview) {
+        if ([chain containsObject:v]) return v;
+    }
+    return nil;
+}
+
+/// 先把自己这一支抬到最上层；还被挡就找共同祖先，按窗口坐标换算好 frame 后
+/// 跨分支插到「压着我们那一支」上面。换父视图不会跑位置。
+- (BOOL)raiseAboveBlocker:(UIView *)blocker {
+    UIView *host = self.superview;
+    if (!host) return NO;
+    [host bringSubviewToFront:self];
+    UIView *still = [self touchBlocker];
+    if (!still) return YES;
+
+    UIView *common = [self commonAncestorWith:still];
+    if (!common || common == self) return NO;
+    UIView *branch = still;
+    while (branch.superview && branch.superview != common) branch = branch.superview;
+    if (branch.superview != common) return NO;
+    if (self.superview == common) {
+        NSArray<UIView *> *subs = common.subviews;
+        NSUInteger si = [subs indexOfObjectIdenticalTo:self];
+        NSUInteger bi = [subs indexOfObjectIdenticalTo:branch];
+        if (si != NSNotFound && bi != NSNotFound && si > bi) return YES;
+    }
+    CGRect frame = [self convertRect:self.bounds toView:common];
+    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+        !isfinite(frame.size.width) || !isfinite(frame.size.height)) {
+        return NO;
+    }
+    [self removeFromSuperview];
+    self.frame = frame;
+    [common insertSubview:self aboveSubview:branch];
+    return YES;
+}
+
+/// 相机页那种情况一帧直接收掉，不做淡出 —— 淡出会让画面先亮一下。
+- (void)hideForCover {
+    _wantVisible = NO;
+    _link.paused = YES;
+    [self.layer removeAllAnimations];
+    self.alpha = 0;
+}
+
 /// 触摸判定分四条：
 /// 1) 必须落在歌词视图自己的可见范围里（这条最要紧，详见 rowAtPoint 的注释）；
 /// 2) 屏幕下边界由设置里的「歌词可摸到哪一行」滑块决定（默认屏幕高度 63%），
@@ -1599,7 +1710,11 @@ static BOOL LFEffectivelyVisible(UIView *view) {
         if (winPt.y < winH * 0.06) return nil;     // 顶部：下拉通知中心
     }
 
-    if (![self rowAtPoint:point]) return nil;
+    // 落在歌词舞台（_viewport）内就接住。
+    // danny 2.0.3 的 hitTest 也是「整块歌词区域 → super」，不要求正好压在字上：
+    // 行是异步排版的，搜索/通知中心回来之后行缓存可能还没重建，
+    // 原来「必须 rowAtPoint」会让整块歌词看得见却一点都摸不着。
+    if (!CGRectContainsPoint(_viewport.frame, point)) return nil;
 
     return [super hitTest:point withEvent:event];
 }
