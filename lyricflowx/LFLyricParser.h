@@ -15,6 +15,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *text;     // 本行文本（已去掉逐字标记）
 @property (nonatomic, copy, nullable) NSString *translation; // 翻译
 @property (nonatomic, copy) NSArray<LFLyricWord *> *words;   // 逐字时间轴（可为空）
+/// words 是「按行时长均分」造出来的（源里只有行级时间戳），不是曲库给的逐字时间。
+/// 手动配对把歌词存成 plist 时靠它决定要不要存逐字表：造出来的不必存，
+/// 还原后照行时间重算一遍一模一样；真逐字（QRC/YRC）才值得落盘。
+@property (nonatomic) BOOL wordsSynthesized;
 @end
 
 /// 整首歌词
@@ -41,6 +45,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 把 "mm:ss.xx" 或 "mm:ss" 解析成秒
 + (NSTimeInterval)timeFromTag:(NSString *)tag;
+
+/// 给一行级时间戳的歌词补一份逐字时间轴（已有真逐字的行不动）。
+/// 从 plist / 缓存之类的「只剩行时间」的副本还原时必须再过一遍，
+/// 否则 words 是空的，卡拉OK 扫光判定 words.count > 1 永远不成立 —— 整首不扫。
++ (void)prepareWordTimings:(LFLyricTrack *)track;
 
 @end
 

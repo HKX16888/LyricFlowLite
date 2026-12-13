@@ -702,6 +702,16 @@ static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
         d[@"t"] = @(l.time);
         d[@"x"] = l.text ?: @"";
         if (l.translation.length) d[@"tr"] = l.translation;
+        // 真逐字（曲库给的 QRC / YRC）才落盘；我们按行时长均分造的那份不存 ——
+        // 还原时照行时间重算一模一样，存下来只是把 plist 撑成几倍大。
+        if (l.words.count > 1 && !l.wordsSynthesized) {
+            NSMutableArray *ws = [NSMutableArray arrayWithCapacity:l.words.count];
+            for (LFLyricWord *w in l.words) {
+                if (![w isKindOfClass:[LFLyricWord class]]) continue;
+                [ws addObject:@{@"t": @(w.time), @"d": @(w.duration), @"x": w.text ?: @""}];
+            }
+            if (ws.count > 1) d[@"w"] = ws;
+        }
         [arr addObject:d];
         if (arr.count >= 3000) break;   // 极端长的逐字稿，别把 plist 写爆
     }
@@ -725,13 +735,31 @@ static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
         line.text = [x isKindOfClass:[NSString class]] ? x : @"";
         NSString *tr = item2[@"tr"];
         if ([tr isKindOfClass:[NSString class]] && tr.length) line.translation = tr;
-        line.words = @[];
+
+        NSArray *ws = item2[@"w"];
+        if ([ws isKindOfClass:[NSArray class]] && ws.count > 1) {
+            NSMutableArray *words = [NSMutableArray arrayWithCapacity:ws.count];
+            for (id wi in ws) {
+                if (![wi isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *wd = wi;
+                LFLyricWord *w = [[LFLyricWord alloc] init];
+                id wt = wd[@"t"], wdur = wd[@"d"], wx = wd[@"x"];
+                w.time = [wt isKindOfClass:[NSNumber class]] ? [wt doubleValue] : 0;
+                w.duration = [wdur isKindOfClass:[NSNumber class]] ? [wdur doubleValue] : 0;
+                w.text = [wx isKindOfClass:[NSString class]] ? wx : @"";
+                if (w.text.length) [words addObject:w];
+            }
+            if (words.count > 1) line.words = words;
+        }
         if (line.text.length) [lines addObject:line];
     }
     if (!lines.count) return nil;
 
     LFLyricTrack *track = [[LFLyricTrack alloc] init];
     track.lines = lines;
+    // 从 plist 还原出来的只有行时间：必须在这里补逐字表，否则这一份整首没有扫光。
+    // （旧的配对记录里本来就没有 w，走的就是这条补算路径，不用让用户重配一遍。）
+    [LFLyricParser prepareWordTimings:track];
     return track;
 }
 

@@ -92,8 +92,13 @@ static const NSUInteger kLFMaxTextLength = 160;
         track = [self parseLRC:s];
     }
     track = [self sanitize:track];
-    [self synthesizeWordTimings:track];
+    [self prepareWordTimings:track];
     return track;
+}
+
++ (void)prepareWordTimings:(LFLyricTrack *)track {
+    if (![track isKindOfClass:[LFLyricTrack class]]) return;
+    [self synthesizeWordTimings:track];
 }
 
 #pragma mark - 逐字时间轴合成
@@ -161,7 +166,10 @@ static const NSUInteger kLFMaxTextLength = 160;
             w.duration = step;
             [words addObject:w];
         }
-        if (words.count > 1) ly.words = words;
+        if (words.count > 1) {
+            ly.words = words;
+            ly.wordsSynthesized = YES;
+        }
     }
 }
 
