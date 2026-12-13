@@ -162,6 +162,16 @@ static NSString *LFTrackKey(NSString *title, NSString *artist) {
 /// 设置里看到的就是锁屏上正在放的那份，一份都不差。
 static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval duration, LFLyricTrack *track) {
     @try {
+        // 没拿到歌词时 timerTick 每 3 秒重试一次；不做去重就是每 3 秒往闪存写一次
+        // 同一份 plist（一首没歌词的歌能写一整晚）。签名一样就直接跳过。
+        NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%lu|%@",
+                         title ?: @"", artist ?: @"", track.sourceName ?: @"-",
+                         (unsigned long)track.lines.count,
+                         track.lines.firstObject.text ?: @""];
+        static NSString *sLastSig = nil;
+        if (sLastSig && [sLastSig isEqualToString:sig]) return;
+        sLastSig = [sig copy];
+
         NSMutableDictionary *rec = [NSMutableDictionary dictionary];
         rec[@"title"]    = title ?: @"";
         rec[@"artist"]   = artist ?: @"";
