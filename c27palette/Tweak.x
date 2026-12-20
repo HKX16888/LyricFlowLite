@@ -14,6 +14,12 @@
 @interface CAMViewfinderViewController : UIViewController
 @end
 
+@interface C27StylePreviewView : UIView
+@end
+
+@interface C27CameraCoordinator : NSObject
+@end
+
 @class LFPaletteDelegate;
 
 static BOOL gPatched = NO;
