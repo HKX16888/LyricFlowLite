@@ -84,6 +84,7 @@ static void LFEnsurePreviewPipeline(void);
 static void LFLayoutStylePreview(void);
 static BOOL LFCurrentStyleIsActive(void);
 static void LFRefreshStylePreviewVisibility(void);
+static UIView *LFFindPreview(UIView *root);
 
 #pragma mark - 日志与标记（写在 App 沙盒 Caches 里，沙盒内一定可写）
 
@@ -801,7 +802,7 @@ static BOOL LFCurrentDeviceIsFront(void) {
     if (!self.output) {
         AVCaptureVideoDataOutput *out = [[AVCaptureVideoDataOutput alloc] init];
         out.alwaysDiscardsLateVideoFrames = YES;
-        NSArray<NSNumber *> *fmts = out.availableVideoPixelFormatTypes;
+        NSArray<NSNumber *> *fmts = out.availableVideoCVPixelFormatTypes;
         OSType chosen = 0;
         for (NSNumber *n in fmts) {
             if (n.unsignedIntValue == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) { chosen = n.unsignedIntValue; break; }
