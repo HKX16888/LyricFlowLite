@@ -1,0 +1,116 @@
+{
+  "SmartStyleCastToTexturePresetMapping": {
+    "BlushWarm": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.425,
+        "Preset": "Soft"
+      }
+    },
+    "BrightPop": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.88,
+        "Preset": "Studio"
+      }
+    },
+    "CloudCover": {
+      "Texture": {
+        "Grain": 1.0,
+        "Intensity": 1.0,
+        "Preset": "Filmic"
+      }
+    },
+    "Colorful": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.75,
+        "Preset": "Soft"
+      }
+    },
+    "Cool": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.88,
+        "Preset": "Studio"
+      }
+    },
+    "DreamyHues": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.88,
+        "Preset": "Soft"
+      }
+    },
+    "Earthy": {
+      "Texture": {
+        "Grain": 1.0,
+        "Intensity": 0.88,
+        "Preset": "Filmic"
+      }
+    },
+    "GoldWarm": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.88,
+        "Preset": "Studio"
+      }
+    },
+    "LongGray": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 1.0,
+        "Preset": "Soft"
+      }
+    },
+    "Neutral": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 1.0,
+        "Preset": "Standard"
+      }
+    },
+    "NoFilter": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 1,
+        "Preset": "Standard"
+      }
+    },
+    "Standard": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 1.0,
+        "Preset": "Standard"
+      }
+    },
+    "StarkBW": {
+      "Texture": {
+        "Grain": 1.0,
+        "Intensity": 1.0,
+        "Preset": "Filmic"
+      }
+    },
+    "TanWarm": {
+      "Texture": {
+        "Grain": 0.0,
+        "Intensity": 0.5,
+        "Preset": "Soft"
+      }
+    },
+    "UrbanCool": {
+      "Texture": {
+        "Grain": 1.0,
+        "Intensity": 0.85,
+        "Preset": "Filmic"
+      }
+    },
+    "WarmAuthentic": {
+      "Texture": {
+        "Grain": 1.0,
+        "Intensity": 1.0,
+        "Preset": "Filmic"
+      }
+    }
+  }
+}

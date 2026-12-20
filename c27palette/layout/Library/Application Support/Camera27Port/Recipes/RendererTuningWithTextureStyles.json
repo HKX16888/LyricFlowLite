@@ -1,0 +1,86 @@
+{
+  "DefaultParameters": {
+    "DefaultUserBias": {
+      "BlushWarm": {
+        "CastIntensity": 0.75,
+        "ColorBias": -0.2,
+        "ToneBias": -0.2
+      },
+      "BrightPop": {
+        "CastIntensity": 1.0,
+        "ColorBias": 0,
+        "ToneBias": 0.18
+      },
+      "CloudCover": {
+        "CastIntensity": 1.0,
+        "ColorBias": 0.4,
+        "ToneBias": 0.4
+      },
+      "Colorful": {
+        "CastIntensity": 1.0,
+        "ColorBias": 0.33,
+        "ToneBias": -0.3
+      },
+      "Cool": {
+        "CastIntensity": 0.75,
+        "ColorBias": -0.1,
+        "ToneBias": 0.35
+      },
+      "DreamyHues": {
+        "CastIntensity": 0.9,
+        "ColorBias": 0.6,
+        "ToneBias": 0.2
+      },
+      "Earthy": {
+        "CastIntensity": 0.85,
+        "ColorBias": -0.2,
+        "ToneBias": -0.85
+      },
+      "GoldWarm": {
+        "CastIntensity": 0.85,
+        "ColorBias": 0.1,
+        "ToneBias": 0.2
+      },
+      "LongGray": {
+        "CastIntensity": 0.75,
+        "ColorBias": -1.0,
+        "ToneBias": 0.0
+      },
+      "Neutral": {
+        "CastIntensity": 0.8,
+        "ColorBias": -0.1,
+        "ToneBias": 0.4
+      },
+      "NoFilter": {
+        "CastIntensity": 1.0,
+        "ColorBias": -0.15,
+        "ToneBias": -0.7
+      },
+      "Standard": {
+        "CastIntensity": 1.0,
+        "ColorBias": 0.0,
+        "ToneBias": 0.0
+      },
+      "StarkBW": {
+        "CastIntensity": 0.5,
+        "ColorBias": 0.0,
+        "ToneBias": -1.0
+      },
+      "TanWarm": {
+        "CastIntensity": 1.0,
+        "ColorBias": 0.2,
+        "ToneBias": 0.2
+      },
+      "UrbanCool": {
+        "CastIntensity": 1.0,
+        "ColorBias": 0.19,
+        "ToneBias": -0.76
+      },
+      "WarmAuthentic": {
+        "CastIntensity": 0.5,
+        "ColorBias": 0.5,
+        "ToneBias": -0.3
+      }
+    }
+  }
+}

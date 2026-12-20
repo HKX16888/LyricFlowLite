@@ -1,16 +1,19 @@
 Package: com.hkx.c27palette
-Name: Camera27 调色盘（精简）
-Description: 只保留 Camera 27.3 移植版的第三代摄影风格与调色盘，其余模块关闭
- 需要先安装 danny 的 Camera 27.3 移植版（com.danny.camera27port）提供风格引擎与配方资源。
- 本插件不改动 danny 的 dylib，只在运行时接管开关：关闭 iOS 27.3 新 Chrome 界面、液态玻璃、
- 专业手动控制、直方图、EXIF 自定义、背景音频混音；保留第三代摄影风格渲染与拍后无损写入相册。
- 0.2.0：自绘 iOS 18 风格调色盘界面（顶部色调/颜色/调色盘读数 + 重置、圆角取景窗、
- 风格横条、点阵调色板、强度滑杆、返回与快门），适配 iOS 17；
- 隐藏 danny 的实时预览层以修复打开后画面畸变；打开时隐藏原生控件、关闭恢复；
- 入口优先挂进原生相机上滑二级菜单的滤镜按钮旁。
+Name: Camera27 调色盘（独立精简版）
+Description: 独立打包的第三代摄影风格调色盘，不再依赖 danny 的 Camera 27.3 移植版
+ 本包已内置调色盘所需的风格引擎与配方/渐变资源（只保留调色盘部分，去掉 Chrome 布局、
+ 液态玻璃、专业手动控制、直方图、EXIF、背景混音、偏好面板等其它模块），请先卸载
+ 原版 com.danny.camera27port 再安装本包。
+ 0.3.0：原生相机界面右上角新增 iOS 18 风格摄影风格圆钮（不再改动上滑二级菜单）；
+ 点开为自绘 iOS 18 风格调色盘：顶部色调/颜色/调色盘读数 + 重置、圆角取景窗与底色/
+ 风格标签、风格横条、点阵调色板、强度滑杆、返回与快门；打开时只保留原生取景画面，
+ 原生控件全部隐藏并在关闭后恢复；屏蔽引擎对原生控件显隐的改写，修复二级菜单错乱；
+ 隐藏引擎的实时预览层以修复画面畸变（取景保持原生清晰，风格在拍摄后写入照片）。
 Maintainer: 忘記也可以.
 Author: 忘記也可以.
 Section: Tweaks
-Depends: mobilesubstrate, firmware (>= 16.0), com.danny.camera27port (>= 0.1.0)
+Depends: mobilesubstrate, firmware (>= 16.0)
+Conflicts: com.danny.camera27port
+Replaces: com.danny.camera27port
 Architecture: iphoneos-arm64
-Version: 0.2.0
+Version: 0.3.0

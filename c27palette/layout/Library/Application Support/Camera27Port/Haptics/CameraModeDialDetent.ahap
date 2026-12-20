@@ -1,0 +1,1 @@
+{"Version":1.0,"Metadata":{"Description":"AHAP pattern for Camera Mode Dial Detent"},"Pattern":[{"Event":{"Time":0.0,"EventType":"HapticTransient","EventParameters":[{"ParameterID":"HapticIntensity","ParameterValue":0.333},{"ParameterID":"HapticSharpness","ParameterValue":0.646}]}}]}

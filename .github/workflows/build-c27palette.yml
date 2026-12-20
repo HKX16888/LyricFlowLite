@@ -33,6 +33,7 @@ jobs:
       - name: Build package
         run: |
           cd c27palette
+          chmod +x postinst 2>/dev/null || true
           make clean
           make package FINALPACKAGE=1 messages=yes
 

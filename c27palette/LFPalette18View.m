@@ -920,7 +920,7 @@ static NSString *LFNumberString(long v) {
     CGSize styleSz = [self.styleTag sizeThatFits:CGSizeMake(260.0, 26.0)];
     CGFloat styleW = ceil(styleSz.width) + 24.0;
     self.styleTag.frame = CGRectMake(vp.origin.x + (vp.size.width - styleW) * 0.5,
-                                     vp.origin.y + vp.size.height - 36.0, styleW, 26.0);
+                                     paletteY - 34.0, styleW, 26.0);
 }
 
 @end

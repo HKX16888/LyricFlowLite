@@ -1,0 +1,4 @@
+#!/bin/sh
+chmod 755 "/var/jb/Library/Application Support/Camera27Palette/Camera27Engine.dylib" >/dev/null 2>&1 || true
+killall -9 Camera >/dev/null 2>&1 || true
+exit 0

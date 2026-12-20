@@ -1,14 +1,18 @@
-// Camera27PaletteHost 0.2.0
-// 只保留 danny Camera27Port 的调色盘引擎：
-//  - 原生相机界面 + 自绘 iOS 18 风格调色盘（LFPalette18View）
-//  - 关掉 danny 的实时预览层（iOS 17 上会画面畸变/拉伸），取景保持原生清晰
-//  - 打开调色盘时隐藏原生控件，关闭时恢复
-//  - 入口：优先插入原相机上滑二级菜单的「滤镜」按钮旁，找不到时回退到悬浮按钮
+// Camera27PaletteHost 0.3.0（独立精简版）
+// 不再依赖 danny 的 Camera 27.3 移植版安装包：
+//   - 本包自带精简后的风格引擎（Camera27Engine.dylib）与调色盘配方/渐变资源
+//   - 启动时 dlopen 引擎并立刻覆盖 C27Config 布尔开关，关闭 Chrome / 液态玻璃 /
+//     专业控制 / 直方图 / EXIF / 背景混音等全部其它模块
+//   - 屏蔽引擎对原生控件显隐的改写（防止 iOS 17 二级菜单错乱）
+//   - 隐藏引擎的实时预览层（iOS 17 上会畸变），取景由原生预览负责
+//   - 自绘 iOS 18 风格调色盘（LFPalette18View），入口是右上角圆形按钮
 
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
 #import "LFPalette18View.h"
 
 @interface CAMViewfinderViewController : UIViewController
@@ -28,10 +32,7 @@ static BOOL gPatched = NO;
 static BOOL gPaletteOpen = NO;
 static __unsafe_unretained CAMViewfinderViewController *gViewfinder = nil;
 static LFPalette18View *gPaletteView = nil;
-static UIButton *gFallbackEntry = nil;
-static UIButton *gNativeEntry = nil;
-static __unsafe_unretained UIView *gFilterButtonRef = nil;
-static BOOL gNativeEntrySwizzled = NO;
+static UIButton *gEntryButton = nil;
 static LFPaletteDelegate *gDelegate = nil;
 static NSMutableArray *gHiddenRecords = nil;
 
@@ -44,6 +45,22 @@ static void LFInstallConfigPatches(void);
 static void LFOpenPalette(void);
 static void LFDismissPalette(void);
 static void LFEnsurePaletteChrome(void);
+
+#pragma mark - 日志（排障用，写入 /var/mobile/Library/Caches/C27Palette.log）
+
+static void LFLog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
+    const char *path = "/var/mobile/Library/Caches/C27Palette.log";
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fputs(line.UTF8String, f);
+        fclose(f);
+    }
+}
 
 #pragma mark - 运行时桥接
 
@@ -77,7 +94,26 @@ static id LFCoordinator(void) {
     return ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedCoordinator"));
 }
 
-// 屏蔽 danny 的实时预览层（iOS 17 上画面会畸变/色块拉伸，取景改由原生预览负责）
+// 自带的风格引擎（从 danny 的包中抽出的精简依赖：只保留引擎与配方资源）
+static void LFLoadEngineIfNeeded(void) {
+    if (objc_getClass("C27Config")) return;
+    const char *paths[] = {
+        "/var/jb/Library/Application Support/Camera27Palette/Camera27Engine.dylib",
+        "/var/jb/Library/MobileSubstrate/DynamicLibraries/Camera27Port.dylib",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        void *h = dlopen(paths[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h) {
+            LFLog("engine loaded: %s", paths[i]);
+            return;
+        }
+        const char *err = dlerror();
+        LFLog("engine dlopen failed: %s (%s)", paths[i], err ? err : "?");
+    }
+}
+
+// 屏蔽引擎的实时预览层（iOS 17 上画面畸变/色块拉伸）
 static void LFHideDannyPreview(void) {
     id coord = LFCoordinator();
     if (!coord) return;
@@ -156,6 +192,8 @@ static void LFInstallConfigPatches(void) {
     LFForceBoolGetter(cfg, "enableBackgroundAudioMix", NO);
     LFForceBoolGetter(cfg, "enableDebugHUD", NO);
     LFForceBoolGetter(cfg, "customExifEnabled", NO);
+
+    LFLog("C27Config patches installed");
 }
 
 static void LFEnsureAttached(void) {
@@ -167,13 +205,25 @@ static void LFEnsureAttached(void) {
     }
 }
 
-static void LFEnsurePaletteChrome(void) {
-    LFInstallConfigPatches();
-    LFEnsureAttached();
+static void LFEnsurePreviewHiddenNow(void) {
     LFHideDannyPreview();
+    id coord = LFCoordinator();
+    if (!coord) return;
+    UIView *spv = (UIView *)LFMsg0(coord, "stylePreviewView");
+    if (spv && !spv.hidden) {
+        spv.hidden = YES;
+        spv.alpha = 0.0;
+    }
 }
 
-#pragma mark - 风格列表（来自 danny 的 C27StyleRecipeStore）
+static void LFEnsurePaletteChrome(void) {
+    LFLoadEngineIfNeeded();
+    LFInstallConfigPatches();
+    LFEnsureAttached();
+    LFEnsurePreviewHiddenNow();
+}
+
+#pragma mark - 风格列表（从引擎的 C27StyleRecipeStore 读取）
 
 static id LFSharedStore(void) {
     Class cls = objc_getClass("C27StyleRecipeStore");
@@ -236,7 +286,6 @@ static NSArray<LFPalette18StyleItem *> *LFBuildStyles(void) {
             }
         }
     }
-
     if (out.count == 0) {
         NSArray<NSString *> *names = @[
             @"Standard", @"BrightPop", @"WarmAuthentic", @"Earthy", @"CloudCover",
@@ -253,35 +302,54 @@ static NSArray<LFPalette18StyleItem *> *LFBuildStyles(void) {
             [out addObject:it];
         }
     }
+    LFLog("styles built: %lu", (unsigned long)out.count);
     return out;
 }
 
-#pragma mark - 隐藏原生控件（打开调色盘时）
+#pragma mark - 找原生预览视图（打开调色盘时只保留预览，其余兄弟全部隐藏）
 
-static void LFWalkFindPreview(UIView *v, UIView **best, CGFloat *bestArea) {
+static void LFWalkPreviewCandidates(UIView *v, NSMutableArray<UIView *> *out) {
     if (!v) return;
     NSString *cn = NSStringFromClass([v class]);
-    if ([cn rangeOfString:@"PreviewView"].location != NSNotFound &&
+    NSString *ln = NSStringFromClass([v.layer class]);
+    BOOL layerMatch = ([ln rangeOfString:@"VideoPreview" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                      ([ln rangeOfString:@"PreviewLayer" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    BOOL nameMatch = ([cn rangeOfString:@"Preview" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    if ((layerMatch || nameMatch) &&
         [cn rangeOfString:@"C27"].location == NSNotFound &&
-        [cn rangeOfString:@"LFPalette"].location == NSNotFound) {
-        CGFloat a = v.bounds.size.width * v.bounds.size.height;
-        if (a > *bestArea) {
-            *bestArea = a;
-            *best = v;
-        }
+        [cn rangeOfString:@"LFPalette"].location == NSNotFound &&
+        ![v isKindOfClass:[UIControl class]]) {
+        [out addObject:v];
     }
-    for (UIView *s in v.subviews) LFWalkFindPreview(s, best, bestArea);
+    for (UIView *s in v.subviews) LFWalkPreviewCandidates(s, out);
 }
 
 static UIView *LFFindPreview(UIView *root) {
+    if (!root) return nil;
+    NSMutableArray<UIView *> *cands = [NSMutableArray array];
+    LFWalkPreviewCandidates(root, cands);
+    if (cands.count == 0 && root.window) {
+        LFWalkPreviewCandidates(root.window, cands);
+    }
     UIView *best = nil;
-    CGFloat bestArea = 0.0;
-    LFWalkFindPreview(root, &best, &bestArea);
+    CGFloat bestArea = -1.0;
+    for (UIView *v in cands) {
+        CGFloat a = v.bounds.size.width * v.bounds.size.height;
+        if (a <= 0.0) a = v.frame.size.width * v.frame.size.height;
+        if (a > bestArea) {
+            bestArea = a;
+            best = v;
+        }
+    }
+    if (best) {
+        LFLog("preview candidate: %s area=%.0f subviews=%lu",
+              NSStringFromClass([best class]).UTF8String, bestArea, (unsigned long)best.subviews.count);
+    }
     return best;
 }
 
-// 沿 root -> 原生预览视图 的层级链，把链上每一层的兄弟视图（除调色盘自身）全部隐藏，
-// 这样原生控件/模式栏/遮罩不会再叠在调色盘上；关闭时按记录恢复。
+// 沿 root -> 预览视图 链，隐藏链上每一层的兄弟视图（除调色盘自身），关闭时恢复。
+// 找不到预览链时什么都不隐藏，避免把取景也藏掉变黑屏。
 static void LFSetPaletteChromeHidden(BOOL hide) {
     UIView *root = gViewfinder ? gViewfinder.view : nil;
     if (hide) {
@@ -291,15 +359,17 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
 
         UIView *preview = LFFindPreview(root);
         NSMutableArray<UIView *> *chain = [NSMutableArray array];
+        BOOL valid = NO;
         if (preview) {
             for (UIView *v = preview; v; v = v.superview) {
                 [chain insertObject:v atIndex:0];
-                if (v == root) break;
+                if (v == root) { valid = YES; break; }
             }
         }
-        if (chain.count == 0 || chain[0] != root) {
-            [chain removeAllObjects];
-            [chain addObject:root];
+        if (!valid) {
+            LFLog("preview chain invalid, skip hiding native chrome");
+            LFHideDannyPreview();
+            return;
         }
         for (NSUInteger i = 0; i < chain.count; i++) {
             UIView *ancestor = chain[i];
@@ -313,6 +383,7 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
             }
         }
         LFHideDannyPreview();
+        LFLog("hidden %lu native views", (unsigned long)gHiddenRecords.count);
     } else {
         for (NSArray *rec in gHiddenRecords) {
             UIView *v = rec[0];
@@ -356,7 +427,6 @@ static void LFForwardCapture(void) {
         return;
     }
 
-    // 常见私有动作兜底
     NSArray<NSString *> *viewSels = @[
         @"takePicture", @"handleTouchUp", @"_handleTouchUp",
         @"_handleShutterButtonTapped", @"handleShutterButtonTapped",
@@ -425,6 +495,7 @@ static void LFOpenPalette(void) {
     LFSetPaletteChromeHidden(YES);
     [root bringSubviewToFront:pv];
     [pv setNeedsLayout];
+    LFLog("palette opened root=%@", NSStringFromClass([root class]));
 }
 
 static void LFDismissPalette(void) {
@@ -438,6 +509,10 @@ static void LFDismissPalette(void) {
     gPaletteView = nil;
     [pv removeFromSuperview];
     LFSetPaletteChromeHidden(NO);
+    if (gEntryButton && gEntryButton.superview) {
+        [gEntryButton.superview bringSubviewToFront:gEntryButton];
+    }
+    LFLog("palette dismissed");
 }
 
 #pragma mark - 委托
@@ -466,7 +541,6 @@ static void LFDismissPalette(void) {
     }
     LFApplyStyle(castName, toneBias, colorBias, intensity, gTexPreset, gTexIntensity, gTexGrain, commit);
     if (commit && view.superview) {
-        // 保持调色盘在最上层
         [view.superview bringSubviewToFront:view];
     }
 }
@@ -483,156 +557,64 @@ static void LFDismissPalette(void) {
 
 @end
 
-#pragma mark - 入口按钮
+#pragma mark - 右上角入口按钮（iOS 18 风格）
 
-static void LFSetupFallbackEntry(void) {
-    if (gFallbackEntry || !gViewfinder) return;
+static void LFSetupEntryButton(void) {
+    if (!gViewfinder) return;
     UIView *root = gViewfinder.view;
     if (!root) return;
 
-    UIButton *btn = [[UIButton alloc] initWithFrame:CGRectMake(0, 0, 46, 46)];
+    if (gEntryButton && gEntryButton.superview == root) {
+        if (!gPaletteOpen) [root bringSubviewToFront:gEntryButton];
+        return;
+    }
+    if (gEntryButton) {
+        [gEntryButton removeFromSuperview];
+        gEntryButton = nil;
+    }
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.translatesAutoresizingMaskIntoConstraints = NO;
-    btn.layer.cornerRadius = 23.0;
+    btn.layer.cornerRadius = 20.0;
     btn.layer.masksToBounds = YES;
-    btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.5];
-    btn.layer.borderWidth = 0.8;
-    btn.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.35] CGColor];
+    btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.42];
+    btn.layer.borderWidth = 0.7;
+    btn.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.22] CGColor];
+
+    UIImage *img = nil;
     if (@available(iOS 13.0, *)) {
-        UIImage *img = [UIImage systemImageNamed:@"paintpalette.fill"];
-        if (img) {
-            UIImageSymbolConfiguration *conf =
-                [UIImageSymbolConfiguration configurationWithPointSize:20.0 weight:UIImageSymbolWeightMedium];
-            UIImage *tinted = [img imageByApplyingSymbolConfiguration:conf];
-            if (tinted) {
-                [btn setImage:tinted forState:UIControlStateNormal];
-                btn.tintColor = [UIColor whiteColor];
-            }
+        img = [UIImage systemImageNamed:@"camera.filters"];
+        if (!img) img = [UIImage systemImageNamed:@"paintpalette.fill"];
+    }
+    if (img) {
+        UIImageSymbolConfiguration *conf =
+            [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightMedium];
+        UIImage *tinted = [img imageByApplyingSymbolConfiguration:conf];
+        if (tinted) {
+            [btn setImage:tinted forState:UIControlStateNormal];
+            btn.tintColor = [UIColor colorWithRed:1.0 green:0.80 blue:0.0 alpha:1.0];
         }
     }
     if (!btn.currentImage) {
         [btn setTitle:@"调色" forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor colorWithRed:1.0 green:0.80 blue:0.0 alpha:1.0]
+                  forState:UIControlStateNormal];
     }
-    btn.accessibilityLabel = @"调色盘";
+    btn.accessibilityLabel = @"摄影风格";
     [btn addTarget:gDelegate action:@selector(handleEntryTap) forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:btn];
 
+    UILayoutGuide *safe = root.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [btn.widthAnchor constraintEqualToConstant:46.0],
-        [btn.heightAnchor constraintEqualToConstant:46.0],
-        [btn.trailingAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.trailingAnchor constant:-10.0],
-        [btn.centerYAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.centerYAnchor constant:-30.0],
+        [btn.widthAnchor constraintEqualToConstant:40.0],
+        [btn.heightAnchor constraintEqualToConstant:40.0],
+        [btn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-14.0],
+        [btn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6.0],
     ]];
 
-    gFallbackEntry = btn;
-}
-
-// 在原生相机上滑二级菜单里找「滤镜」按钮（CAMFilterButton / 文案含 滤镜·Filters），
-// 在它旁边放一个同尺寸的调色盘按钮；找不到就不动，用悬浮按钮兜底。
-static void LFWalkFindFilter(UIView *v, UIView **found) {
-    if (!v || *found) return;
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn rangeOfString:@"Filter" options:NSCaseInsensitiveSearch].location != NSNotFound &&
-        [cn rangeOfString:@"C27"].location == NSNotFound &&
-        [v isKindOfClass:[UIControl class]] &&
-        v.bounds.size.width >= 24.0 && v.bounds.size.height >= 24.0) {
-        *found = v;
-        return;
-    }
-    NSString *label = v.accessibilityLabel ?: @"";
-    if ([label rangeOfString:@"滤镜"].location != NSNotFound ||
-        [label rangeOfString:@"Filters"].location != NSNotFound) {
-        if ([v isKindOfClass:[UIControl class]] || v.gestureRecognizers.count > 0) {
-            *found = v;
-            return;
-        }
-    }
-    for (UIView *s in v.subviews) LFWalkFindFilter(s, found);
-}
-
-static UIView *LFFindNativeFilterButton(UIView *root) {
-    UIView *found = nil;
-    LFWalkFindFilter(root, &found);
-    return found;
-}
-
-static void LFInstallNativeEntryIfFound(void) {
-    if (gNativeEntry || !gViewfinder) return;
-    UIView *root = gViewfinder.view;
-    if (!root) return;
-
-    UIView *filterBtn = LFFindNativeFilterButton(root);
-    if (!filterBtn || !filterBtn.superview) return;
-    UIView *superview = filterBtn.superview;
-    CGFloat side = MAX(filterBtn.bounds.size.width, 34.0);
-
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.36];
-    btn.layer.cornerRadius = side * 0.5;
-    btn.layer.masksToBounds = YES;
-    if (@available(iOS 13.0, *)) {
-        UIImage *img = [UIImage systemImageNamed:@"paintpalette.fill"];
-        if (img) {
-            UIImageSymbolConfiguration *conf =
-                [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightMedium];
-            UIImage *tinted = [img imageByApplyingSymbolConfiguration:conf];
-            if (tinted) {
-                [btn setImage:tinted forState:UIControlStateNormal];
-                btn.tintColor = [UIColor whiteColor];
-            }
-        }
-    }
-    if (!btn.currentImage) {
-        [btn setTitle:@"调色" forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    }
-    btn.accessibilityLabel = @"调色盘";
-    [btn addTarget:gDelegate action:@selector(handleEntryTap) forControlEvents:UIControlEventTouchUpInside];
-
-    gNativeEntry = btn;
-    gFilterButtonRef = filterBtn;
-
-    if ([superview isKindOfClass:[UIStackView class]]) {
-        UIStackView *stack = (UIStackView *)superview;
-        [stack addArrangedSubview:btn];
-        [NSLayoutConstraint activateConstraints:@[
-            [btn.widthAnchor constraintEqualToConstant:side],
-            [btn.heightAnchor constraintEqualToConstant:side],
-        ]];
-    } else {
-        [superview addSubview:btn];
-        btn.frame = CGRectMake(filterBtn.frame.origin.x - side - 10.0,
-                               filterBtn.frame.origin.y + (filterBtn.frame.size.height - side) * 0.5,
-                               side, side);
-        if (!gNativeEntrySwizzled) {
-            Class svCls = [superview class];
-            Method m = class_getInstanceMethod(svCls, @selector(layoutSubviews));
-            if (m) {
-                __block IMP origImp = method_getImplementation(m);
-                IMP newImp = imp_implementationWithBlock(^(UIView *sv, SEL _cmd) {
-                    ((void (*)(id, SEL))origImp)(sv, _cmd);
-                    UIView *fb = gFilterButtonRef;
-                    UIButton *ne = gNativeEntry;
-                    if (ne && fb && ne.superview == sv && fb.superview == sv) {
-                        CGRect f = fb.frame;
-                        CGFloat s = MAX(f.size.width, 34.0);
-                        ne.frame = CGRectMake(f.origin.x - s - 10.0,
-                                              f.origin.y + (f.size.height - s) * 0.5,
-                                              s, s);
-                        ne.layer.cornerRadius = s * 0.5;
-                    }
-                });
-                method_setImplementation(m, newImp);
-                gNativeEntrySwizzled = YES;
-            }
-        }
-    }
-
-    if (gFallbackEntry && !gFallbackEntry.hidden) {
-        gFallbackEntry.hidden = YES;
-    }
+    gEntryButton = btn;
+    if (!gPaletteOpen) [root bringSubviewToFront:btn];
 }
 
 #pragma mark - Hooks
@@ -645,40 +627,30 @@ static void LFInstallNativeEntryIfFound(void) {
     if (!gDelegate) {
         gDelegate = [[LFPaletteDelegate alloc] init];
     }
-    LFInstallConfigPatches();
-    LFEnsureAttached();
-    LFSetupFallbackEntry();
-    LFInstallNativeEntryIfFound();
-
-    __weak CAMViewfinderViewController *weakVC = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (weakVC) {
-            LFEnsureAttached();
-            LFInstallNativeEntryIfFound();
-        }
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (weakVC) {
-            LFInstallNativeEntryIfFound();
-        }
-    });
+    LFEnsurePaletteChrome();
+    LFSetupEntryButton();
+    LFLog("viewDidLoad hooked");
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     gViewfinder = self;
     LFEnsurePaletteChrome();
-    LFSetupFallbackEntry();
-    LFInstallNativeEntryIfFound();
+    LFSetupEntryButton();
+}
+
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (gEntryButton && gEntryButton.superview == self.view && !gPaletteOpen) {
+        [self.view bringSubviewToFront:gEntryButton];
+    }
 }
 
 %end
 
 %hook C27StylePreviewView
 
-// iOS 17 上 danny 的 Metal 实时预览会畸变，直接永远隐藏
+// iOS 17 上引擎的 Metal 实时预览会畸变，永远隐藏
 - (void)refreshVisibility {
     self.hidden = YES;
     self.alpha = 0.0;
@@ -701,14 +673,20 @@ static void LFInstallNativeEntryIfFound(void) {
     LFHideDannyPreview();
 }
 
+// 不再让引擎改写原生控件显隐（iOS 17 二级菜单错乱元凶之一）
 - (void)applyLegacyChromeVisibility {
-    %orig;
+    LFHideDannyPreview();
+}
+
+- (void)bringNativeCoreControlsToFrontIfNeeded:(id)arg {
+    (void)arg;
     LFHideDannyPreview();
 }
 
 %end
 
 %ctor {
-    // 尽早覆盖 C27Config 的布尔 getter，避免 danny 在 attach 前读到默认值
+    // 1) 加载自带的精简引擎  2) 立刻覆盖开关，避免它在 attach 前读到默认值
+    LFLoadEngineIfNeeded();
     LFInstallConfigPatches();
 }

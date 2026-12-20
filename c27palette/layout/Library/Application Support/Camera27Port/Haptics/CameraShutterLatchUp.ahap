@@ -1,0 +1,1 @@
+{"Version":1.0,"Metadata":{"Description":"AHAP pattern for Camera Shutter Latch Up"},"Pattern":[{"Event":{"Time":0.0,"EventType":"HapticTransient","EventParameters":[{"ParameterID":"HapticIntensity","ParameterValue":0.275},{"ParameterID":"HapticSharpness","ParameterValue":0.938}]}}]}

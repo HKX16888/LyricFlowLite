@@ -1,0 +1,1 @@
+{"Version":1.0,"Metadata":{"Description":"AHAP pattern for Camera Control Half Press Down"},"Pattern":[{"Event":{"Time":0.0,"EventType":"HapticTransient","EventParameters":[{"ParameterID":"HapticIntensity","ParameterValue":0.38},{"ParameterID":"HapticSharpness","ParameterValue":0.563}]}}]}

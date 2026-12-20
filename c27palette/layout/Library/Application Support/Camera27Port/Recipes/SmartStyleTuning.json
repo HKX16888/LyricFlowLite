@@ -1,0 +1,55 @@
+{
+  "V1": {
+    "Default": {
+      "ANSTMasksMatchingTimeInSecondsThreshold": 0.001,
+      "ApplyMaxTemporalFilterOrder": 18,
+      "CoefficientsFilteringGaussianScale": 20,
+      "CoefficientsFilteringHalfWindowTime": 0.4,
+      "CoefficientsFilteringIIR1HistoryFactorRampUpStep": 0.1,
+      "CoefficientsFilteringIIR1InitialHistoryFactor": 0,
+      "CoefficientsFilteringIIR1MaxHistoryFactor": 0.7,
+      "CoefficientsFilteringIIR3": [
+        0.0201,
+        0.0402,
+        0.0201,
+        -0.6414,
+        1.561
+      ],
+      "LearningRate": 2,
+      "SRLCurrentValueWeight": 0.1,
+      "SRLParameters": {
+        "BiasFactorSRLv2": 0.1,
+        "FaceExpDifThreshold": 0.1,
+        "MaskThreshold": 0.3,
+        "MatchPreview": 1.0,
+        "MaxBoost_I": 2.1,
+        "MaxBoost_II": 2.1,
+        "MaxBoost_III": 2.1,
+        "MaxBoost_IV": 2.1,
+        "MaxBoost_V": 2.1,
+        "MaxBoost_VI": 2.1,
+        "MaxCurveBoost": 0.95,
+        "MaxTargetRatioDarkening": 0.6,
+        "MinCurveBoost": 0.05,
+        "MinDarken_I": 0.7,
+        "MinDarken_II": 0.7,
+        "MinDarken_III": 0.7,
+        "MinDarken_IV": 0.65,
+        "MinDarken_V": 0.65,
+        "MinDarken_VI": 0.65,
+        "MinFaceSize": 0.1,
+        "RelightOnlyPersonMask": true,
+        "TargetMedian_I": 0.53,
+        "TargetMedian_II": 0.52,
+        "TargetMedian_III": 0.51,
+        "TargetMedian_IV": 0.47,
+        "TargetMedian_V": 0.4,
+        "TargetMedian_VI": 0.3,
+        "ToneSimilaritySigma": 0.05
+      },
+      "SRLSkinToneLevelFilterMaxAgeFrames": 100,
+      "SRLSkinToneLevelFilterMaxFaceHistory": 10,
+      "StatsUpdateDeltaTimeThreshold": 1
+    }
+  }
+}
