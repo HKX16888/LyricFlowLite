@@ -277,6 +277,8 @@ static const NSUInteger kLFMaxTextLength = 160;
     }];
     LFLyricTrack *track = [LFLyricTrack new];
     track.lines = lines;
+    // 直接调用入口也要过一遍过滤（空行、重复行、超长行），跟 parse: 那条路保持一致
+    track = [self sanitize:track];
     return track;
 }
 
