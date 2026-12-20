@@ -774,13 +774,49 @@ static UIImage *LFPaletteDoneIcon(CGFloat size) {
     float defInt = it.defaultIntensity;
     self.intensity = LFClamp(defInt > 0.01f ? defInt : 1.0f, 0.0, 1.0);
 
+    // 切换风格动画：旧取景窗遮罩路径（用于平滑过渡到新取景窗）
+    CGPathRef oldMask = self.holeLayer.path ? CGPathCreateCopy(self.holeLayer.path) : NULL;
+
     [self.pad setTone:self.tone color:self.color];
     self.slider.value = self.intensity;
-    self.styleTag.text = it.displayName;
     self.dotsView.index = self.index;
-    [self reloadStyleVisuals];
+
+    [UIView transitionWithView:self.styleTag
+                      duration:0.22
+                       options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
+                    animations:^{
+        self.styleTag.text = it.displayName;
+    } completion:nil];
+
+    [UIView transitionWithView:self.pad
+                      duration:0.30
+                       options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
+                    animations:^{
+        [self reloadStyleVisuals];
+    } completion:nil];
+
     [self updateReadouts];
+    [self setNeedsLayout];
+    [UIView animateWithDuration:0.30
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        [self layoutIfNeeded];
+    } completion:nil];
     [self layoutIfNeeded];
+
+    // 取景窗形状改变时（例如标准↔非标准 强度滑杆出现/隐藏）平滑动画
+    CGPathRef newMask = self.holeLayer.path;
+    if (oldMask && newMask && !CGPathEqualToPath(oldMask, newMask)) {
+        CABasicAnimation *pa = [CABasicAnimation animationWithKeyPath:@"path"];
+        pa.fromValue = (__bridge id)oldMask;
+        pa.toValue = (__bridge id)newMask;
+        pa.duration = 0.30;
+        pa.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [self.holeLayer addAnimation:pa forKey:@"lf.viewport"];
+    }
+    if (oldMask) CFRelease(oldMask);
+
     [self notifyCommit:commit];
 }
 
@@ -826,6 +862,109 @@ static UIImage *LFPaletteDoneIcon(CGFloat size) {
     if ([self.delegate respondsToSelector:@selector(palette18DidRequestCapture:)]) {
         [self.delegate palette18DidRequestCapture:self];
     }
+}
+
+#pragma mark 打开/关闭动画
+
+- (UIBezierPath *)maskPathWithWindow:(CGRect)win radius:(CGFloat)radius {
+    UIBezierPath *full = [UIBezierPath bezierPathWithRect:self.bounds];
+    [full appendPath:[UIBezierPath bezierPathWithRoundedRect:win cornerRadius:radius]];
+    full.usesEvenOddFillRule = YES;
+    return full;
+}
+
+- (NSArray<UIView *> *)animatedChromeViews {
+    NSMutableArray<UIView *> *list = [NSMutableArray array];
+    if (self.gridView) [list addObject:self.gridView];
+    if (self.topPill) [list addObject:self.topPill];
+    if (self.doneButton) [list addObject:self.doneButton];
+    if (self.baseTag) [list addObject:self.baseTag];
+    if (self.styleTag) [list addObject:self.styleTag];
+    if (self.dotsView) [list addObject:self.dotsView];
+    if (self.backButton) [list addObject:self.backButton];
+    if (self.pad) [list addObject:self.pad];
+    if (self.slider && !self.slider.hidden) [list addObject:self.slider];
+    if (self.shutterButton) [list addObject:self.shutterButton];
+    return list;
+}
+
+- (void)animateIn {
+    [self layoutIfNeeded];
+    CGRect vp = self.viewportRect;
+    if (CGRectIsEmpty(vp)) return;
+    [self.holeLayer removeAllAnimations];
+
+    UIBezierPath *finalPath = [self maskPathWithWindow:vp radius:24.0];
+    UIBezierPath *startPath = [self maskPathWithWindow:CGRectInset(self.bounds, -48.0, -48.0)
+                                                radius:24.0];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.holeLayer.path = finalPath.CGPath;
+    [CATransaction commit];
+
+    CABasicAnimation *holeAnim = [CABasicAnimation animationWithKeyPath:@"path"];
+    holeAnim.fromValue = (__bridge id)startPath.CGPath;
+    holeAnim.toValue = (__bridge id)finalPath.CGPath;
+    holeAnim.duration = 0.40;
+    holeAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [self.holeLayer addAnimation:holeAnim forKey:@"lf.open"];
+
+    NSArray<UIView *> *views = [self animatedChromeViews];
+    for (UIView *v in views) {
+        v.alpha = 0.0;
+        CGFloat dy = (v == self.pad) ? 26.0 : 14.0;
+        v.transform = CGAffineTransformMakeTranslation(0.0, dy);
+    }
+    [UIView animateWithDuration:0.46
+                          delay:0.08
+         usingSpringWithDamping:0.86
+          initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        for (UIView *v in views) {
+            v.alpha = 1.0;
+            v.transform = CGAffineTransformIdentity;
+        }
+    } completion:nil];
+}
+
+- (void)animateOutWithCompletion:(void (^)(void))completion {
+    [self layoutIfNeeded];
+    [self.holeLayer removeAllAnimations];
+    CGRect vp = self.viewportRect;
+    UIBezierPath *curPath = [self maskPathWithWindow:vp radius:24.0];
+    UIBezierPath *endPath = [self maskPathWithWindow:CGRectInset(self.bounds, -48.0, -48.0)
+                                              radius:24.0];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.holeLayer.path = endPath.CGPath;
+    [CATransaction commit];
+
+    CABasicAnimation *holeAnim = [CABasicAnimation animationWithKeyPath:@"path"];
+    holeAnim.fromValue = (__bridge id)curPath.CGPath;
+    holeAnim.toValue = (__bridge id)endPath.CGPath;
+    holeAnim.duration = 0.30;
+    holeAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [self.holeLayer addAnimation:holeAnim forKey:@"lf.close"];
+
+    NSArray<UIView *> *views = [self animatedChromeViews];
+    [UIView animateWithDuration:0.22
+                          delay:0.0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        for (UIView *v in views) {
+            v.alpha = 0.0;
+            v.transform = CGAffineTransformMakeTranslation(0.0, 14.0);
+        }
+    } completion:^(BOOL finished) {
+        (void)finished;
+        if (!completion) return;
+        // 等黑幕收拢动画（0.30s）走完再移除视图，避免一闪露出被隐藏的原生控件
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            completion();
+        });
+    }];
 }
 
 #pragma mark 布局
@@ -948,8 +1087,11 @@ static UIImage *LFPaletteDoneIcon(CGFloat size) {
         [full appendPath:window];
     }
     full.usesEvenOddFillRule = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.holeLayer.frame = b;
     self.holeLayer.path = full.CGPath;
+    [CATransaction commit];
 
     // 九宫格
     self.gridView.frame = vp;

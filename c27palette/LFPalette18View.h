@@ -40,6 +40,10 @@ NS_ASSUME_NONNULL_BEGIN
                           tone:(float)tone
                          color:(float)color
                      intensity:(float)intensity;
+
+// 打开动画（黑幕收拢到圆角取景窗 + 控件浮入）/ 关闭动画（黑幕铺开 + 控件淡出）
+- (void)animateIn;
+- (void)animateOutWithCompletion:(nullable void (^)(void))completion;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -1,14 +1,17 @@
-// Camera27PaletteHost 0.3.0（独立精简版）
+// Camera27PaletteHost 0.7.0（独立精简版）
 // 不再依赖 danny 的 Camera 27.3 移植版安装包：
 //   - 本包自带精简后的风格引擎（Camera27Engine.dylib）与调色盘配方/渐变资源
 //   - 启动时 dlopen 引擎并立刻覆盖 C27Config 布尔开关，关闭 Chrome / 液态玻璃 /
 //     专业控制 / 直方图 / EXIF / 背景混音等全部其它模块
 //   - 屏蔽引擎对原生控件显隐的改写（防止 iOS 17 二级菜单错乱）
 //   - 隐藏引擎的实时预览层（iOS 17 上会畸变），取景由原生预览负责
-//   - 自绘 iOS 18 风格调色盘（LFPalette18View），入口是右上角圆形按钮
+//   - 拍后在 CAMPersistenceController 写文件前把当前风格烘焙进照片像素
+//     （引擎自带的相册观察者链路要求相机拥有「所有照片」读写权限，通常拿不到）
+//   - 自绘 iOS 18 风格调色盘（LFPalette18View），入口与原生实况按钮同一行，
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
@@ -133,6 +136,12 @@ static void LFPreviewRefresh(id self, SEL _cmd) {
     v.alpha = 0.0;
     v.userInteractionEnabled = NO;
 }
+// 引擎原本在拍后把待处理照片入队，再由相册变更观察者异步重渲染并写成
+// PHContentEditingOutput 编辑版本。相机 App 通常只有「仅添加照片」权限，
+// 观察者根本注册不上；而且我们已在写文件前把风格烘焙进像素，这里直接空操作避免二次调色。
+static void LFCoordIgnorePendingStill(id self, SEL _cmd, id photo) {
+    (void)self; (void)_cmd; (void)photo;
+}
 
 static void LFInstallEngineOverrides(void) {
     Class coord = objc_getClass("C27CameraCoordinator");
@@ -141,6 +150,8 @@ static void LFInstallEngineOverrides(void) {
         if (m1) method_setImplementation(m1, (IMP)LFCoordApplyLegacyChrome);
         Method m2 = class_getInstanceMethod(coord, sel_registerName("bringNativeCoreControlsToFrontIfNeeded:"));
         if (m2) method_setImplementation(m2, (IMP)LFCoordBringNative);
+        Method m3 = class_getInstanceMethod(coord, sel_registerName("recordPendingStillFromPhoto:"));
+        if (m3) method_setImplementation(m3, (IMP)LFCoordIgnorePendingStill);
         LFLog(@"coordinator overrides installed");
     }
     Class spvCls = objc_getClass("C27StylePreviewView");
@@ -193,6 +204,134 @@ static void LFApplyStyle(NSString *cast, float tone, float color, float intensit
     if (persist && cfg) {
         ((void (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("synchronize"));
     }
+}
+
+#pragma mark - 拍后烘焙风格（写文件前直接改像素，不依赖相册权限）
+
+// 把当前风格应用到一张照片数据（HEIC/HEIF/JPEG）上，返回重新编码后的数据；
+// 不需要调色或不是支持的图片格式时返回 nil（调用方原样写盘）。
+static NSData *LFMaybeRenderPhotoData(id dataObj) {
+    if (![dataObj isKindOfClass:[NSData class]]) return nil;
+    NSData *data = (NSData *)dataObj;
+    if (data.length < 128) return nil;
+
+    id cfg = LFConfig();
+    id renderer = LFRenderer();
+    if (!cfg || !renderer) return nil;
+
+    NSString *cast = LFMsg0(cfg, "activeStyleCast");
+    if (![cast isKindOfClass:[NSString class]] || cast.length == 0) cast = @"Standard";
+    float tone = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("styleToneBias"));
+    float color = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("styleColorBias"));
+    float intensity = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("stylePaletteIntensity"));
+    long preset = ((long (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("texturePreset"));
+    float texInt = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("textureIntensity"));
+    float grain = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("textureGrain"));
+
+    BOOL paletteActive;
+    Class ps = objc_getClass("C27PaletteStage");
+    if (ps && [ps respondsToSelector:sel_registerName("isIdentityCast:toneBias:colorBias:")]) {
+        paletteActive = !((BOOL (*)(id, SEL, id, float, float))objc_msgSend)(
+            (id)ps, sel_registerName("isIdentityCast:toneBias:colorBias:"), cast, tone, color);
+    } else {
+        paletteActive = !([cast isEqualToString:@"Standard"] || [cast isEqualToString:@"None"]);
+    }
+    BOOL texActive;
+    Class ts = objc_getClass("C27TextureStage");
+    if (ts && [ts respondsToSelector:sel_registerName("isActiveForPreset:intensity:")]) {
+        texActive = ((BOOL (*)(id, SEL, long, float))objc_msgSend)(
+            (id)ts, sel_registerName("isActiveForPreset:intensity:"), preset, texInt);
+    } else {
+        texActive = (preset > 0 && texInt > 0.001f);
+    }
+    BOOL grainActive;
+    Class gs = objc_getClass("C27GrainStage");
+    if (gs && [gs respondsToSelector:sel_registerName("isActiveForGrainIntensity:")]) {
+        grainActive = ((BOOL (*)(id, SEL, float))objc_msgSend)(
+            (id)gs, sel_registerName("isActiveForGrainIntensity:"), grain);
+    } else {
+        grainActive = (grain > 0.001f);
+    }
+    if (!paletteActive && !texActive && !grainActive) return nil;
+
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!src) return nil;
+    CFStringRef type = CGImageSourceGetType(src);
+    NSString *typeStr = type ? [(__bridge NSString *)type copy] : @"";
+    BOOL supported = ([typeStr isEqualToString:@"public.heic"] ||
+                      [typeStr isEqualToString:@"public.heif"] ||
+                      [typeStr isEqualToString:@"public.jpeg"]);
+    if (!supported) {   // ProRAW 等格式留给系统，不乱动
+        CFRelease(src);
+        return nil;
+    }
+    CGImageRef srcImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    if (!srcImg) {
+        CFRelease(src);
+        LFLog(@"bake: decode failed type=%@", typeStr);
+        return nil;
+    }
+    size_t pw = CGImageGetWidth(srcImg);
+    size_t ph = CGImageGetHeight(srcImg);
+    if (pw == 0 || ph == 0) {
+        CGImageRelease(srcImg);
+        CFRelease(src);
+        return nil;
+    }
+    UIImage *inImage = [UIImage imageWithCGImage:srcImg];
+    CGImageRelease(srcImg);
+
+    id coord = LFCoordinator();
+    BOOL front = NO;
+    BOOL night = NO;
+    if (coord) {
+        front = ((BOOL (*)(id, SEL))objc_msgSend)(coord, sel_registerName("lastFrontCamera"));
+        night = ((BOOL (*)(id, SEL))objc_msgSend)(coord, sel_registerName("lastNightMode"));
+    }
+
+    NSDate *t0 = [NSDate date];
+    UIImage *outImage = ((UIImage *(*)(id, SEL, id, id, id, id, id,
+                                       float, float, float, long, float, float, BOOL, BOOL))objc_msgSend)(
+        renderer,
+        sel_registerName("renderStillImage:personMatte:skinMatte:skyMatte:castName:toneBias:colorBias:castIntensity:texturePreset:textureIntensity:textureGrain:isFrontCamera:isNightMode:"),
+        inImage, nil, nil, nil, cast, tone, color, intensity, preset, texInt, grain, front, night);
+    CGImageRef outCG = outImage ? outImage.CGImage : NULL;
+    if (!outCG || outCG == inImage.CGImage) {
+        CFRelease(src);
+        LFLog(@"bake: render returned input cast=%@ (metal unavailable?)", cast);
+        return nil;
+    }
+
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    NSMutableData *outData = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)outData, type, 1, NULL);
+    if (dest) {
+        CGImageDestinationAddImage(dest, outCG, (__bridge CFDictionaryRef)props);
+    }
+    BOOL ok = dest && CGImageDestinationFinalize(dest);
+    if (dest) CFRelease(dest);
+    BOOL fallbackJPEG = NO;
+    if (!ok) {
+        // HEIC 编码失败时退回 JPEG
+        [outData setLength:0];
+        fallbackJPEG = YES;
+        dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)outData, CFSTR("public.jpeg"), 1, NULL);
+        if (dest) {
+            CGImageDestinationAddImage(dest, outCG, (__bridge CFDictionaryRef)props);
+            ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+    }
+    CFRelease(src);
+    if (!ok || outData.length == 0) {
+        LFLog(@"bake: encode failed cast=%@ type=%@", cast, typeStr);
+        return nil;
+    }
+    double ms = -[t0 timeIntervalSinceNow] * 1000.0;
+    LFLog(@"bake: ok cast=%@ type=%@%@ tone=%.2f color=%.2f int=%.2f tex=%ld/%.2f/%.2f grain=%.2f %zux%zu -> %luB %.0fms",
+          cast, typeStr, fallbackJPEG ? @"->jpeg" : @"", tone, color, intensity, preset, texInt, grain,
+          pw, ph, (unsigned long)outData.length, ms);
+    return [outData copy];
 }
 
 #pragma mark - 配置开关
@@ -659,7 +798,21 @@ static void LFOpenPalette(void) {
     LFSetPaletteChromeHidden(YES);
     [root bringSubviewToFront:pv];
     [pv setNeedsLayout];
+    [pv layoutIfNeeded];
+    [pv animateIn];
     LFLog(@"palette opened root=%@", NSStringFromClass([root class]));
+}
+
+static void LFRestoreAfterPalette(void) {
+    LFSetPaletteChromeHidden(NO);
+    if (gEntryButton) {
+        gEntryButton.hidden = NO;
+        if (gEntryButton.superview) {
+            [gEntryButton.superview bringSubviewToFront:gEntryButton];
+        }
+        LFLayoutEntryButton();
+    }
+    LFLog(@"palette dismissed");
 }
 
 static void LFDismissPalette(void) {
@@ -671,16 +824,14 @@ static void LFDismissPalette(void) {
     gPaletteOpen = NO;
     LFPalette18View *pv = gPaletteView;
     gPaletteView = nil;
-    [pv removeFromSuperview];
-    LFSetPaletteChromeHidden(NO);
-    if (gEntryButton) {
-        gEntryButton.hidden = NO;
-        if (gEntryButton.superview) {
-            [gEntryButton.superview bringSubviewToFront:gEntryButton];
-        }
-        LFLayoutEntryButton();
+    if (!pv) {
+        LFRestoreAfterPalette();
+        return;
     }
-    LFLog(@"palette dismissed");
+    [pv animateOutWithCompletion:^{
+        [pv removeFromSuperview];
+        LFRestoreAfterPalette();
+    }];
 }
 
 #pragma mark - 委托
@@ -727,11 +878,9 @@ static void LFDismissPalette(void) {
 
 #pragma mark - 右上角入口按钮（iOS 18 风格摄影风格图标，不挡实况）
 
-// 入口按钮固定在相机顶部一处位置（不跟随二级菜单里的原生「摄影风格」按钮移动）
+// 入口按钮与原生顶部按钮同行（实况等）：每次布局都按当前按钮位置重新对齐
 static int gCollectBudget = 0;
-static BOOL gEntryCachedValid = NO;
-static CGSize gEntryCachedRootSize = {0.0, 0.0};
-static CGRect gEntryCachedFrame = {{0, 0}, {0, 0}};
+static CGRect gEntryLastLogged = {{0, 0}, {0, 0}};
 
 // 画 iOS 18 的摄影风格图标：圆角方框 + 3x3 点阵 + 中心实心点（纯白，无圆形底）
 static UIImage *LFCreateStyleIcon(CGFloat size) {
@@ -797,26 +946,40 @@ static void LFCollectTopControls(UIView *v, UIView *root, NSMutableArray<NSValue
 static CGRect LFEntryFrameForRoot(UIView *root) {
     const CGFloat side = 44.0;
     CGSize rootSize = root.bounds.size;
-    if (gEntryCachedValid && CGSizeEqualToSize(rootSize, gEntryCachedRootSize)) {
-        return gEntryCachedFrame;
-    }
-
     CGFloat W = rootSize.width;
     UIEdgeInsets insets = root.safeAreaInsets;
     CGFloat top = insets.top;
     if (top < 20.0) top = 20.0;
+    CGFloat left = insets.left;
     CGFloat right = insets.right;
 
-    // 固定放右上角，并避开顶部已有的原生按钮（实况 / 闪光灯 / 上滑箭头等）。
-    // 不再顶替原生「摄影风格」按钮——它在 iOS 17 的上滑二级菜单里，跟着它走按钮会跳到下面。
+    // 收集顶部原生按钮，最靠右的那个就是实况（同心圆）按钮
     NSMutableArray<NSValue *> *avoid = [NSMutableArray array];
-    gCollectBudget = 500;
-    LFCollectTopControls(root, root, avoid, top + 96.0);
-    CGFloat startX = W - right - 6.0 - side;
-    CGFloat y = top + 2.0;
-    CGRect chosen = CGRectMake(startX, y, side, side);
-    for (int k = 0; k < 5; k++) {
-        CGRect cand = CGRectMake(startX - k * (side + 2.0), y, side, side);
+    gCollectBudget = 900;
+    LFCollectTopControls(root, root, avoid, top + 100.0);
+    CGRect anchor = CGRectNull;
+    for (NSValue *val in avoid) {
+        CGRect r = [val CGRectValue];
+        if (CGRectIsNull(anchor) || CGRectGetMaxX(r) > CGRectGetMaxX(anchor)) anchor = r;
+    }
+
+    CGFloat y;
+    CGFloat x;
+    if (!CGRectIsNull(anchor)) {
+        // 与实况按钮水平居中对齐，贴在其左侧（间隔 4pt）
+        y = CGRectGetMidY(anchor) - side * 0.5;
+        x = CGRectGetMinX(anchor) - 4.0 - side;
+    } else {
+        y = top + 2.0;
+        x = W - right - 6.0 - side;
+    }
+    if (x < left + 4.0) x = left + 4.0;
+    if (y < 0.0) y = 0.0;
+
+    CGRect chosen = CGRectMake(x, y, side, side);
+    for (int k = 0; k < 6; k++) {
+        CGRect cand = CGRectMake(x - k * (side + 2.0), y, side, side);
+        if (cand.origin.x < left + 4.0) break;
         BOOL hit = NO;
         for (NSValue *val in avoid) {
             CGRect r = [val CGRectValue];
@@ -824,9 +987,16 @@ static CGRect LFEntryFrameForRoot(UIView *root) {
         }
         if (!hit) { chosen = cand; break; }
     }
-    gEntryCachedRootSize = rootSize;
-    gEntryCachedFrame = chosen;
-    gEntryCachedValid = YES;
+    if (!CGRectEqualToRect(chosen, gEntryLastLogged)) {
+        gEntryLastLogged = chosen;
+        LFLog(@"entry frame: %.1f,%.1f anchor=%@ top=%.1f avoid=%lu",
+              chosen.origin.x, chosen.origin.y,
+              CGRectIsNull(anchor) ? @"none"
+                  : [NSString stringWithFormat:@"%.1f,%.1f %.0fx%.0f",
+                     CGRectGetMinX(anchor), CGRectGetMinY(anchor),
+                     CGRectGetWidth(anchor), CGRectGetHeight(anchor)],
+              top, (unsigned long)avoid.count);
+    }
     return chosen;
 }
 
@@ -854,7 +1024,6 @@ static void LFSetupEntryButton(void) {
         [gEntryButton removeFromSuperview];
         gEntryButton = nil;
     }
-    gEntryCachedValid = NO;
 
     // iOS 18 的样子：无底色无边框的小图标（44pt 热区、27pt 图标），不再是大圆钮
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -891,7 +1060,6 @@ static void LFSetupEntryButton(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     gViewfinder = self;
-    gEntryCachedValid = NO;
     LFEnsurePaletteChrome();
     LFSetupEntryButton();
 }
@@ -941,6 +1109,23 @@ static void LFSetupEntryButton(void) {
 - (void)bringNativeCoreControlsToFrontIfNeeded:(id)arg {
     (void)arg;
     LFHideDannyPreview();
+}
+
+%end
+
+// 相机把照片/HEIC 写盘前，把当前风格烘焙进 JPEG/HEIC 像素
+%hook CAMPersistenceController
+
+- (id)_writeJPEGToURL:(id)url withData:(id)data thumbnail:(id)thumbnail properties:(id)properties duringBurst:(BOOL)burst error:(id)error {
+    NSData *baked = LFMaybeRenderPhotoData(data);
+    if (baked) data = baked;
+    return %orig(url, data, thumbnail, properties, burst, error);
+}
+
+- (id)_writeDataToURL:(id)url withData:(id)data duringBurst:(BOOL)burst error:(id)error {
+    NSData *baked = LFMaybeRenderPhotoData(data);
+    if (baked) data = baked;
+    return %orig(url, data, burst, error);
 }
 
 %end
