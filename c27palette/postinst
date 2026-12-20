@@ -1,4 +1,5 @@
 #!/bin/sh
+rm -f /var/mobile/Library/Caches/C27.bake.running /var/mobile/Library/Caches/C27.bake.failed /var/mobile/Library/Caches/C27Palette.log
 chmod 755 "/var/jb/Library/Application Support/Camera27Palette/Camera27Engine.dylib" >/dev/null 2>&1 || true
 killall -9 Camera >/dev/null 2>&1 || true
 exit 0

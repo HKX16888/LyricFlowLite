@@ -1,4 +1,4 @@
-// Camera27PaletteHost 0.7.0（独立精简版）
+// Camera27PaletteHost 0.7.1（独立精简版）
 // 不再依赖 danny 的 Camera 27.3 移植版安装包：
 //   - 本包自带精简后的风格引擎（Camera27Engine.dylib）与调色盘配方/渐变资源
 //   - 启动时 dlopen 引擎并立刻覆盖 C27Config 布尔开关，关闭 Chrome / 液态玻璃 /
@@ -6,7 +6,7 @@
 //   - 屏蔽引擎对原生控件显隐的改写（防止 iOS 17 二级菜单错乱）
 //   - 隐藏引擎的实时预览层（iOS 17 上会畸变），取景由原生预览负责
 //   - 拍后在 CAMPersistenceController 写文件前把当前风格烘焙进照片像素
-//     （引擎自带的相册观察者链路要求相机拥有「所有照片」读写权限，通常拿不到）
+//     （0.7.1：带崩溃自保护标记与分步日志；调色盘打开时后台预热 Metal 管线）
 //   - 自绘 iOS 18 风格调色盘（LFPalette18View），入口与原生实况按钮同一行，
 
 #import <UIKit/UIKit.h>
@@ -16,6 +16,8 @@
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
+#import <sys/stat.h>
+#import <unistd.h>
 #import "LFPalette18View.h"
 
 @interface CAMViewfinderViewController : UIViewController
@@ -49,6 +51,7 @@ static void LFOpenPalette(void);
 static void LFDismissPalette(void);
 static void LFEnsurePaletteChrome(void);
 static void LFLayoutEntryButton(void);
+static id LFSharedStore(void);
 
 #pragma mark - 日志（排障用，写入 /var/mobile/Library/Caches/C27Palette.log）
 
@@ -208,11 +211,61 @@ static void LFApplyStyle(NSString *cast, float tone, float color, float intensit
 
 #pragma mark - 拍后烘焙风格（写文件前直接改像素，不依赖相册权限）
 
+// ---- 烘焙自保护：任何一次烘焙/预热导致进程被杀，下次启动自动降级为「不烘焙」 ----
+// 标记文件放在 Caches：
+//   C27.bake.running —— 正在渲染（正常结束会删除；若下次启动还在，说明上次死在这里）
+//   C27.bake.failed  —— 最近一次失败/崩溃时间戳；6 小时内不再烘焙，相机与相册保持可用
+//   C27.nobake       —— 手动开关：存在则永不烘焙（可用于排障）
+static BOOL gBakeDisabled = NO;
+static BOOL gBakeGuardDone = NO;
+static id gBakeLock = nil;
+static NSString *const kLFBakeRunningPath = @"/var/mobile/Library/Caches/C27.bake.running";
+static NSString *const kLFBakeFailedPath = @"/var/mobile/Library/Caches/C27.bake.failed";
+static NSString *const kLFNoBakePath = @"/var/mobile/Library/Caches/C27.nobake";
+
+static double LFFileAge(NSString *path) {
+    struct stat st;
+    if (stat(path.UTF8String, &st) != 0) return -1.0;
+    return [[NSDate date] timeIntervalSince1970] - (double)st.st_mtime;
+}
+static void LFMarkerWrite(NSString *path, NSString *text) {
+    NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
+    [d writeToFile:path options:NSDataWritingAtomic error:NULL];
+}
+static void LFMarkerClear(NSString *path) {
+    unlink(path.UTF8String);
+}
+
+static void LFBakeGuardCheck(void) {
+    if (gBakeGuardDone) return;
+    gBakeGuardDone = YES;
+    if (!gBakeLock) gBakeLock = [[NSObject alloc] init];
+
+    if (access(kLFNoBakePath.UTF8String, F_OK) == 0) {
+        gBakeDisabled = YES;
+        LFLog(@"bake: disabled (C27.nobake present)");
+        return;
+    }
+    if (access(kLFBakeRunningPath.UTF8String, F_OK) == 0) {
+        NSString *step = [NSString stringWithContentsOfFile:kLFBakeRunningPath
+                                                  encoding:NSUTF8StringEncoding
+                                                     error:NULL];
+        LFLog(@"bake: previous session died during bake/warmup step=[%@]", step ?: @"?");
+        LFMarkerClear(kLFBakeRunningPath);
+        LFMarkerWrite(kLFBakeFailedPath,
+                      [NSString stringWithFormat:@"%.0f", [[NSDate date] timeIntervalSince1970]]);
+    }
+    double age = LFFileAge(kLFBakeFailedPath);
+    if (age >= 0.0 && age < 6.0 * 3600.0) {
+        gBakeDisabled = YES;
+        LFLog(@"bake: recent failure %.0fs ago -> disabled this session (camera still saves photos)",
+              age);
+    }
+}
+
 // 把当前风格应用到一张照片数据（HEIC/HEIF/JPEG）上，返回重新编码后的数据；
 // 不需要调色或不是支持的图片格式时返回 nil（调用方原样写盘）。
-static NSData *LFMaybeRenderPhotoData(id dataObj) {
-    if (![dataObj isKindOfClass:[NSData class]]) return nil;
-    NSData *data = (NSData *)dataObj;
+static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
     if (data.length < 128) return nil;
 
     id cfg = LFConfig();
@@ -289,18 +342,33 @@ static NSData *LFMaybeRenderPhotoData(id dataObj) {
         night = ((BOOL (*)(id, SEL))objc_msgSend)(coord, sel_registerName("lastNightMode"));
     }
 
+    // 确认 Metal 上下文（首次调用会在后台/写盘线程在线编译 MSL 着色器）
+    Class mc = objc_getClass("C27MetalContext");
+    if (mc) {
+        id ctx = ((id (*)(id, SEL))objc_msgSend)((id)mc, sel_registerName("sharedContext"));
+        if (!ctx) {
+            CFRelease(src);
+            LFLog(@"bake: metal context unavailable cast=%@", cast);
+            return nil;
+        }
+    }
+
+    LFMarkerWrite(kLFBakeRunningPath, @"bake:render");
     NSDate *t0 = [NSDate date];
     UIImage *outImage = ((UIImage *(*)(id, SEL, id, id, id, id, id,
                                        float, float, float, long, float, float, BOOL, BOOL))objc_msgSend)(
         renderer,
         sel_registerName("renderStillImage:personMatte:skinMatte:skyMatte:castName:toneBias:colorBias:castIntensity:texturePreset:textureIntensity:textureGrain:isFrontCamera:isNightMode:"),
         inImage, nil, nil, nil, cast, tone, color, intensity, preset, texInt, grain, front, night);
+    LFMarkerWrite(kLFBakeRunningPath, @"bake:encode");
+    double renderMs = -[t0 timeIntervalSinceNow] * 1000.0;
     CGImageRef outCG = outImage ? outImage.CGImage : NULL;
     if (!outCG || outCG == inImage.CGImage) {
         CFRelease(src);
-        LFLog(@"bake: render returned input cast=%@ (metal unavailable?)", cast);
+        LFLog(@"bake: render returned input cast=%@ (%.0fms)", cast, renderMs);
         return nil;
     }
+    LFLog(@"bake: render ok %.0fms cast=%@", renderMs, cast);
 
     NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
     NSMutableData *outData = [NSMutableData data];
@@ -332,6 +400,122 @@ static NSData *LFMaybeRenderPhotoData(id dataObj) {
           cast, typeStr, fallbackJPEG ? @"->jpeg" : @"", tone, color, intensity, preset, texInt, grain,
           pw, ph, (unsigned long)outData.length, ms);
     return [outData copy];
+}
+
+static NSData *LFMaybeRenderPhotoData(id dataObj) {
+    LFBakeGuardCheck();
+    if (gBakeDisabled) return nil;
+    if (![dataObj isKindOfClass:[NSData class]]) return nil;
+    NSData *data = (NSData *)dataObj;
+
+    NSData *result = nil;
+    @synchronized(gBakeLock) {
+        @autoreleasepool {
+            @try {
+                result = LFMaybeRenderPhotoDataInner(data);
+            } @catch (NSException *e) {
+                LFLog(@"bake: exception %@: %@", e.name, e.reason);
+                result = nil;
+            }
+        }
+        LFMarkerClear(kLFBakeRunningPath);
+    }
+    return result;
+}
+
+// ---- 调色盘打开后在后台预热一次：提前编译 Metal 着色器管线，避免写盘时才第一次编译 ----
+
+static UIImage *LFWarmupTestImage(void) {
+    const size_t w = 96, h = 72;
+    uint8_t *buf = (uint8_t *)calloc(w * h * 4, 1);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!buf || !cs) {
+        if (buf) free(buf);
+        if (cs) CGColorSpaceRelease(cs);
+        return nil;
+    }
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            uint8_t *p = buf + (y * w + x) * 4;
+            p[0] = (uint8_t)(40 + x * 160 / w);
+            p[1] = (uint8_t)(60 + y * 140 / h);
+            p[2] = 120;
+            p[3] = 255;
+        }
+    }
+    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(buf);
+        return nil;
+    }
+    CGImageRef cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    free(buf);
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return img;
+}
+
+static void LFStartWarmupIfNeeded(void) {
+    static BOOL sScheduled = NO;
+    LFBakeGuardCheck();
+    if (sScheduled || gBakeDisabled) return;
+    sScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                @synchronized(gBakeLock) {
+                    @try {
+                        id cfg = LFConfig();
+                        id renderer = LFRenderer();
+                        if (!cfg || !renderer) return;
+                        if (access(kLFBakeRunningPath.UTF8String, F_OK) == 0) return;   // 已有烘焙在跑
+                        UIImage *test = LFWarmupTestImage();
+                        if (!test) return;
+
+                        // 选一个非 Standard 的风格，确保真的走 Metal 渲染而不是直接返回原图
+                        NSString *cast = @"BrightPop";
+                        float tone = 0.0f, color = 0.0f, intensity = 1.0f;
+                        long preset = 0;
+                        float texInt = 0.0f, grain = 0.0f;
+                        id store = LFSharedStore();
+                        id stylesObj = store ? LFMsg0(store, "allStyles") : nil;
+                        Class psc = objc_getClass("C27PaletteStage");
+                        if (psc && [stylesObj isKindOfClass:[NSArray class]]) {
+                            for (id d in (NSArray *)stylesObj) {
+                                NSString *cn = LFMsg0(d, "castName");
+                                if (![cn isKindOfClass:[NSString class]] || cn.length == 0) continue;
+                                float tt = ((float (*)(id, SEL))objc_msgSend)(d, sel_registerName("defaultToneBias"));
+                                float cc = ((float (*)(id, SEL))objc_msgSend)(d, sel_registerName("defaultColorBias"));
+                                BOOL ident = ((BOOL (*)(id, SEL, id, float, float))objc_msgSend)(
+                                    (id)psc, sel_registerName("isIdentityCast:toneBias:colorBias:"), cn, tt, cc);
+                                if (!ident) { cast = [cn copy]; tone = tt; color = cc; break; }
+                            }
+                        }
+                        if ([cast isEqualToString:@"Standard"]) cast = @"BrightPop";
+
+                        LFMarkerWrite(kLFBakeRunningPath, @"warmup:render");
+                        NSDate *t0 = [NSDate date];
+                        UIImage *out = ((UIImage *(*)(id, SEL, id, id, id, id, id,
+                                                      float, float, float, long, float, float, BOOL, BOOL))objc_msgSend)(
+                            renderer,
+                            sel_registerName("renderStillImage:personMatte:skinMatte:skyMatte:castName:toneBias:colorBias:castIntensity:texturePreset:textureIntensity:textureGrain:isFrontCamera:isNightMode:"),
+                            test, nil, nil, nil, cast, tone, color, intensity, preset, texInt, grain, NO, NO);
+                        double ms = -[t0 timeIntervalSinceNow] * 1000.0;
+                        BOOL ok = out && out.CGImage && out.CGImage != test.CGImage;
+                        LFLog(@"warmup: %@ %.0fms cast=%@", ok ? @"ok" : @"no-change", ms, cast);
+                    } @catch (NSException *e) {
+                        LFLog(@"warmup: exception %@: %@", e.name, e.reason);
+                    }
+                    LFMarkerClear(kLFBakeRunningPath);
+                }
+            }
+        });
+    });
 }
 
 #pragma mark - 配置开关
@@ -801,6 +985,7 @@ static void LFOpenPalette(void) {
     [pv layoutIfNeeded];
     [pv animateIn];
     LFLog(@"palette opened root=%@", NSStringFromClass([root class]));
+    LFStartWarmupIfNeeded();
 }
 
 static void LFRestoreAfterPalette(void) {
@@ -1138,4 +1323,5 @@ static void LFSetupEntryButton(void) {
     LFInstallEngineOverrides();
     LFInstallConfigPatches();
     LFSchedulePreviewGuard();
+    LFBakeGuardCheck();
 }
