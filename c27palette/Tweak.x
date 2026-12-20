@@ -45,6 +45,7 @@ static void LFInstallConfigPatches(void);
 static void LFOpenPalette(void);
 static void LFDismissPalette(void);
 static void LFEnsurePaletteChrome(void);
+static void LFLayoutEntryButton(void);
 
 #pragma mark - 日志（排障用，写入 /var/mobile/Library/Caches/C27Palette.log）
 
@@ -381,17 +382,35 @@ static UIView *LFFindPreview(UIView *root) {
     }
     UIView *best = nil;
     CGFloat bestArea = -1.0;
-    for (UIView *v in cands) {
-        CGFloat a = v.bounds.size.width * v.bounds.size.height;
-        if (a <= 0.0) a = v.frame.size.width * v.frame.size.height;
-        if (a > bestArea) {
-            bestArea = a;
-            best = v;
+    // 第一优先：图层本身就是 AVCaptureVideoPreviewLayer 的视图（真正出画面的那一个）
+    Class vpLayerCls = NSClassFromString(@"AVCaptureVideoPreviewLayer");
+    if (vpLayerCls) {
+        for (UIView *v in cands) {
+            if (![v.layer isKindOfClass:vpLayerCls]) continue;
+            CGFloat a = v.bounds.size.width * v.bounds.size.height;
+            if (a <= 0.0) a = v.frame.size.width * v.frame.size.height;
+            if (a > bestArea) {
+                bestArea = a;
+                best = v;
+            }
+        }
+    }
+    if (!best) {
+        bestArea = -1.0;
+        for (UIView *v in cands) {
+            CGFloat a = v.bounds.size.width * v.bounds.size.height;
+            if (a <= 0.0) a = v.frame.size.width * v.frame.size.height;
+            if (a > bestArea) {
+                bestArea = a;
+                best = v;
+            }
         }
     }
     if (best) {
-        LFLog(@"preview candidate: %s area=%.0f subviews=%lu",
-              NSStringFromClass([best class]).UTF8String, bestArea, (unsigned long)best.subviews.count);
+        LFLog(@"preview candidate: %s layer=%s area=%.0f subviews=%lu",
+              NSStringFromClass([best class]).UTF8String,
+              NSStringFromClass([best.layer class]).UTF8String,
+              bestArea, (unsigned long)best.subviews.count);
     }
     return best;
 }
@@ -419,19 +438,29 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
             LFHideDannyPreview();
             return;
         }
-        for (NSUInteger i = 0; i < chain.count; i++) {
+        // 只隐藏「链上每层父视图里、除通向预览的那个子视图以外」的兄弟。
+        // 注意：链的最后一环是预览视图本身，绝不能去隐藏它的子视图——
+        // 0.3.0 打开后整屏黑就是因为把预览容器（CAMPreviewView）里真正出画面的子视图也藏了。
+        for (NSUInteger i = 0; i + 1 < chain.count; i++) {
             UIView *ancestor = chain[i];
-            UIView *next = (i + 1 < chain.count) ? chain[i + 1] : nil;
+            UIView *next = chain[i + 1];
             for (UIView *sub in [ancestor.subviews copy]) {
-                if (sub == gPaletteView) continue;
-                if (next && sub == next) continue;
+                if (sub == gPaletteView || sub == next) continue;
                 if (sub.hidden) continue;
+                NSString *cn = NSStringFromClass([sub class]);
+                // 其它「Preview」相关视图也不藏，避免误伤真正的取景画面
+                if ([cn rangeOfString:@"Preview" options:NSCaseInsensitiveSearch].location != NSNotFound &&
+                    [cn rangeOfString:@"C27"].location == NSNotFound) {
+                    continue;
+                }
                 [gHiddenRecords addObject:@[ sub, @(sub.hidden) ]];
                 sub.hidden = YES;
             }
         }
         LFHideDannyPreview();
-        LFLog(@"hidden %lu native views", (unsigned long)gHiddenRecords.count);
+        LFLog(@"hidden %lu native views (preview kept: %@)",
+              (unsigned long)gHiddenRecords.count,
+              NSStringFromClass([preview class]));
     } else {
         for (NSArray *rec in gHiddenRecords) {
             UIView *v = rec[0];
@@ -539,6 +568,7 @@ static void LFOpenPalette(void) {
 
     gPaletteView = pv;
     gPaletteOpen = YES;
+    if (gEntryButton) gEntryButton.hidden = YES;
 
     LFSetPaletteChromeHidden(YES);
     [root bringSubviewToFront:pv];
@@ -557,8 +587,12 @@ static void LFDismissPalette(void) {
     gPaletteView = nil;
     [pv removeFromSuperview];
     LFSetPaletteChromeHidden(NO);
-    if (gEntryButton && gEntryButton.superview) {
-        [gEntryButton.superview bringSubviewToFront:gEntryButton];
+    if (gEntryButton) {
+        gEntryButton.hidden = NO;
+        if (gEntryButton.superview) {
+            [gEntryButton.superview bringSubviewToFront:gEntryButton];
+        }
+        LFLayoutEntryButton();
     }
     LFLog(@"palette dismissed");
 }
@@ -605,7 +639,186 @@ static void LFDismissPalette(void) {
 
 @end
 
-#pragma mark - 右上角入口按钮（iOS 18 风格）
+#pragma mark - 右上角入口按钮（iOS 18 风格摄影风格图标，不挡实况）
+
+static __weak UIView *gNativeStyleButton = nil;
+
+// 画 iOS 18 的摄影风格图标：圆角方框 + 3x3 点阵 + 中心实心点（纯白，无圆形底）
+static UIImage *LFCreateStyleIcon(CGFloat size) {
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size) format:fmt];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        (void)ctx;
+        CGFloat s = size;
+        UIColor *white = [UIColor whiteColor];
+
+        CGFloat inset = s * 0.09;
+        CGRect frameRect = CGRectInset(CGRectMake(0, 0, s, s), inset, inset);
+        CGFloat radius = frameRect.size.width * 0.28;
+        UIBezierPath *frame = [UIBezierPath bezierPathWithRoundedRect:frameRect cornerRadius:radius];
+        frame.lineWidth = MAX(1.5, s * 0.062);
+        [[white colorWithAlphaComponent:0.96] setStroke];
+        [frame stroke];
+
+        CGFloat cx = s * 0.5;
+        CGFloat cy = s * 0.5;
+        CGFloat step = s * 0.185;
+        CGFloat dot = MAX(1.9, s * 0.072);
+        [[white colorWithAlphaComponent:0.9] setFill];
+        for (int iy = -1; iy <= 1; iy++) {
+            for (int ix = -1; ix <= 1; ix++) {
+                if (ix == 0 && iy == 0) continue;
+                CGFloat px = cx + ix * step;
+                CGFloat py = cy + iy * step;
+                UIBezierPath *d = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(px - dot * 0.5, py - dot * 0.5, dot, dot)];
+                [d fill];
+            }
+        }
+        CGFloat cd = MAX(3.0, s * 0.14);
+        UIBezierPath *center = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - cd * 0.5, cy - cd * 0.5, cd, cd)];
+        [center fill];
+    }];
+}
+
+// 原生 iOS 17 相机的「摄影风格」按钮：按 ivar 名 + 视图树（类名/无障碍标签）找
+static UIView *LFSearchStyleButtonInTree(UIView *v) {
+    if (!v) return nil;
+    NSString *cn = NSStringFromClass([v class]);
+    BOOL ours = ([cn rangeOfString:@"LFPalette"].location != NSNotFound) ||
+                ([cn rangeOfString:@"C27"].location != NSNotFound);
+    if (!ours) {
+        NSString *label = v.accessibilityLabel ?: @"";
+        NSString *lower = [label lowercaseString];
+        BOOL isLive = ([label rangeOfString:@"实况"].location != NSNotFound) ||
+                      ([lower rangeOfString:@"live"].location != NSNotFound);
+        BOOL nameHit = ([cn rangeOfString:@"Style" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        BOOL labelHit = ([label rangeOfString:@"摄影风格"].location != NSNotFound) ||
+                        ([lower rangeOfString:@"photographic"].location != NSNotFound) ||
+                        ([lower rangeOfString:@"styles"].location != NSNotFound);
+        if (!isLive && (nameHit || labelHit)) {
+            CGSize sz = v.bounds.size;
+            if (sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0 &&
+                v.window && !v.hidden && v.alpha > 0.05 &&
+                v != (UIView *)gEntryButton && v != (UIView *)gPaletteView) {
+                return v;
+            }
+        }
+    }
+    for (UIView *s in v.subviews) {
+        UIView *r = LFSearchStyleButtonInTree(s);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static UIView *LFFindNativeStyleButton(UIView *root) {
+    if (!gViewfinder || !root) return nil;
+    for (Class c = [gViewfinder class]; c && c != [NSObject class]; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        Ivar *ivars = class_copyIvarList(c, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *nm = ivar_getName(ivars[i]);
+            if (!nm) continue;
+            NSString *lower = [[NSString stringWithUTF8String:nm] lowercaseString];
+            if ([lower rangeOfString:@"style"].location == NSNotFound) continue;
+            id val = object_getIvar(gViewfinder, ivars[i]);
+            if (val && [val isKindOfClass:[UIView class]]) {
+                UIView *v = (UIView *)val;
+                if ([v isDescendantOfView:root]) {
+                    CGSize sz = v.bounds.size;
+                    if (sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0) {
+                        free(ivars);
+                        return v;
+                    }
+                }
+            }
+        }
+        free(ivars);
+    }
+    return LFSearchStyleButtonInTree(root);
+}
+
+// 收集顶部区域里已有的原生按钮（实况 / 闪光灯 / 上滑箭头等），入口要避开它们
+static void LFCollectTopControls(UIView *v, UIView *root, NSMutableArray<NSValue *> *out, CGFloat topLimit) {
+    if (!v) return;
+    if (v != (UIView *)gEntryButton && v != (UIView *)gPaletteView && v != gNativeStyleButton) {
+        NSString *cn = NSStringFromClass([v class]);
+        BOOL ours = ([cn rangeOfString:@"LFPalette"].location != NSNotFound) ||
+                    ([cn rangeOfString:@"C27"].location != NSNotFound);
+        if (!ours && v.window && !v.hidden && v.alpha > 0.05) {
+            BOOL maybeButton = [v isKindOfClass:[UIControl class]] || v.accessibilityLabel.length > 0;
+            CGSize sz = v.bounds.size;
+            if (maybeButton && sz.width >= 12.0 && sz.width <= 100.0 &&
+                sz.height >= 12.0 && sz.height <= 100.0) {
+                CGRect r = [v convertRect:v.bounds toView:root];
+                if (CGRectGetMidY(r) < topLimit) {
+                    [out addObject:[NSValue valueWithCGRect:r]];
+                }
+            }
+        }
+    }
+    for (UIView *s in v.subviews) LFCollectTopControls(s, root, out, topLimit);
+}
+
+static CGRect LFEntryFrameForRoot(UIView *root) {
+    const CGFloat side = 44.0;
+    CGFloat W = root.bounds.size.width;
+    UIEdgeInsets insets = root.safeAreaInsets;
+    CGFloat top = insets.top;
+    if (top < 20.0) top = 20.0;
+    CGFloat right = insets.right;
+
+    // 1) 找到原生摄影风格按钮：顶替它的位置，并把原生按钮藏起来
+    if (!gNativeStyleButton) {
+        UIView *found = LFFindNativeStyleButton(root);
+        if (found) {
+            gNativeStyleButton = found;
+            LFLog(@"native style button: %@ frame=%@",
+                  NSStringFromClass([found class]),
+                  NSStringFromCGRect([found convertRect:found.bounds toView:root]));
+        }
+    }
+    UIView *native = gNativeStyleButton;
+    if (native) {
+        native.hidden = YES;
+        native.userInteractionEnabled = NO;
+        if ([native isDescendantOfView:root]) {
+            CGRect nr = [native convertRect:native.bounds toView:root];
+            if (nr.size.width > 1.0 && nr.size.height > 1.0) {
+                CGFloat cx = CGRectGetMidX(nr);
+                CGFloat cy = CGRectGetMidY(nr);
+                return CGRectMake(cx - side * 0.5, cy - side * 0.5, side, side);
+            }
+        }
+    }
+
+    // 2) 否则放右上角，并避开顶部已有的原生按钮（实况为首要避让对象）
+    NSMutableArray<NSValue *> *avoid = [NSMutableArray array];
+    LFCollectTopControls(root, root, avoid, top + 96.0);
+    CGFloat startX = W - right - 6.0 - side;
+    CGFloat y = top + 2.0;
+    for (int k = 0; k < 5; k++) {
+        CGRect cand = CGRectMake(startX - k * (side + 2.0), y, side, side);
+        BOOL hit = NO;
+        for (NSValue *val in avoid) {
+            CGRect r = [val CGRectValue];
+            if (CGRectIntersectsRect(cand, CGRectInset(r, -3.0, -3.0))) { hit = YES; break; }
+        }
+        if (!hit) return cand;
+    }
+    return CGRectMake(startX, y, side, side);
+}
+
+static void LFLayoutEntryButton(void) {
+    if (!gEntryButton || gPaletteOpen) return;
+    UIView *root = gViewfinder ? gViewfinder.view : nil;
+    if (!root || gEntryButton.superview != root) return;
+    CGRect f = LFEntryFrameForRoot(root);
+    if (!CGRectEqualToRect(f, gEntryButton.frame)) {
+        gEntryButton.frame = f;
+    }
+}
 
 static void LFSetupEntryButton(void) {
     if (!gViewfinder) return;
@@ -614,54 +827,29 @@ static void LFSetupEntryButton(void) {
 
     if (gEntryButton && gEntryButton.superview == root) {
         if (!gPaletteOpen) [root bringSubviewToFront:gEntryButton];
+        LFLayoutEntryButton();
         return;
     }
     if (gEntryButton) {
         [gEntryButton removeFromSuperview];
         gEntryButton = nil;
     }
+    gNativeStyleButton = nil;
 
+    // iOS 18 的样子：无底色无边框的小图标（44pt 热区、27pt 图标），不再是大圆钮
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.translatesAutoresizingMaskIntoConstraints = NO;
-    btn.layer.cornerRadius = 20.0;
-    btn.layer.masksToBounds = YES;
-    btn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.42];
-    btn.layer.borderWidth = 0.7;
-    btn.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.22] CGColor];
-
-    UIImage *img = nil;
-    if (@available(iOS 13.0, *)) {
-        img = [UIImage systemImageNamed:@"camera.filters"];
-        if (!img) img = [UIImage systemImageNamed:@"paintpalette.fill"];
-    }
-    if (img) {
-        UIImageSymbolConfiguration *conf =
-            [UIImageSymbolConfiguration configurationWithPointSize:18.0 weight:UIImageSymbolWeightMedium];
-        UIImage *tinted = [img imageByApplyingSymbolConfiguration:conf];
-        if (tinted) {
-            [btn setImage:tinted forState:UIControlStateNormal];
-            btn.tintColor = [UIColor colorWithRed:1.0 green:0.80 blue:0.0 alpha:1.0];
-        }
-    }
-    if (!btn.currentImage) {
-        [btn setTitle:@"调色" forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-        [btn setTitleColor:[UIColor colorWithRed:1.0 green:0.80 blue:0.0 alpha:1.0]
-                  forState:UIControlStateNormal];
-    }
+    btn.backgroundColor = [UIColor clearColor];
+    btn.frame = CGRectMake(0, 0, 44.0, 44.0);
+    btn.adjustsImageWhenHighlighted = NO;
     btn.accessibilityLabel = @"摄影风格";
+    UIImage *icon = LFCreateStyleIcon(27.0);
+    [btn setImage:icon forState:UIControlStateNormal];
+    btn.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [btn addTarget:gDelegate action:@selector(handleEntryTap) forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:btn];
 
-    UILayoutGuide *safe = root.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [btn.widthAnchor constraintEqualToConstant:40.0],
-        [btn.heightAnchor constraintEqualToConstant:40.0],
-        [btn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-14.0],
-        [btn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6.0],
-    ]];
-
     gEntryButton = btn;
+    LFLayoutEntryButton();
     if (!gPaletteOpen) [root bringSubviewToFront:btn];
 }
 
@@ -687,10 +875,13 @@ static void LFSetupEntryButton(void) {
     LFSetupEntryButton();
 }
 
-- (void)viewWillLayoutSubviews {
+- (void)viewDidLayoutSubviews {
     %orig;
-    if (gEntryButton && gEntryButton.superview == self.view && !gPaletteOpen) {
-        [self.view bringSubviewToFront:gEntryButton];
+    if (gEntryButton) {
+        LFLayoutEntryButton();
+        if (!gPaletteOpen && gEntryButton.superview == self.view) {
+            [self.view bringSubviewToFront:gEntryButton];
+        }
     }
 }
 

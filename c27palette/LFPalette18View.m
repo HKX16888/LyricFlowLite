@@ -353,7 +353,6 @@ static NSString *LFNumberString(long v) {
 @property (nonatomic, strong) UIView *topPill;
 @property (nonatomic, strong) NSArray<UILabel *> *readoutLabels;
 @property (nonatomic, strong) UIButton *resetButton;
-@property (nonatomic, strong) UIButton *closeButton;
 @property (nonatomic, strong) UILabel *baseTag;
 @property (nonatomic, strong) UILabel *styleTag;
 @property (nonatomic, strong) UIScrollView *shelf;
@@ -435,30 +434,6 @@ static NSString *LFNumberString(long v) {
     _resetButton.accessibilityLabel = @"重置";
     [_resetButton addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
     [_topPill addSubview:_resetButton];
-
-    // 右上角关闭（风格图标）
-    _closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    _closeButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.48];
-    _closeButton.layer.cornerRadius = 18.0;
-    _closeButton.layer.borderWidth = 0.6;
-    _closeButton.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.16] CGColor];
-    UIImage *styleImg = [UIImage systemImageNamed:@"camera.filters"];
-    if (styleImg) {
-        UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
-        UIImage *tinted = [styleImg imageByApplyingSymbolConfiguration:cfg];
-        if (tinted) {
-            [_closeButton setImage:tinted forState:UIControlStateNormal];
-            _closeButton.tintColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0];
-        }
-    }
-    if (!_closeButton.currentImage) {
-        [_closeButton setTitle:@"✓" forState:UIControlStateNormal];
-        [_closeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    }
-    _closeButton.accessibilityLabel = @"完成";
-    [_closeButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:_closeButton];
 
     // 取景窗内标签
     _baseTag = [self makeTagLabelWithText:@"底色"];
@@ -826,10 +801,6 @@ static NSString *LFNumberString(long v) {
     }
     CGFloat resetS = 26.0;
     self.resetButton.frame = CGRectMake(pillW - 8.0 - resetS, (pillH - resetS) * 0.5, resetS, resetS);
-
-    // 右上角关闭
-    CGFloat closeS = 36.0;
-    self.closeButton.frame = CGRectMake(W - 12.0 - closeS, pillY + 1.0, closeS, closeS);
 
     // 底部：风格横条
     CGFloat shelfH = 34.0;
