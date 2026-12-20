@@ -20,7 +20,9 @@
 @interface C27CameraCoordinator : NSObject
 @end
 
-@class LFPaletteDelegate;
+@interface LFPaletteDelegate : NSObject <LFPalette18ViewDelegate>
+- (void)handleEntryTap;
+@end
 
 static BOOL gPatched = NO;
 static BOOL gPaletteOpen = NO;
@@ -256,24 +258,25 @@ static NSArray<LFPalette18StyleItem *> *LFBuildStyles(void) {
 
 #pragma mark - 隐藏原生控件（打开调色盘时）
 
-static UIView *LFFindPreview(UIView *root) {
-    __block UIView *best = nil;
-    __block CGFloat bestArea = 0.0;
-    __block void (^walk)(UIView *);
-    walk = ^(UIView *v) {
-        NSString *cn = NSStringFromClass([v class]);
-        if ([cn rangeOfString:@"PreviewView"].location != NSNotFound &&
-            [cn rangeOfString:@"C27"].location == NSNotFound &&
-            [cn rangeOfString:@"LFPalette"].location == NSNotFound) {
-            CGFloat a = v.bounds.size.width * v.bounds.size.height;
-            if (a > bestArea) {
-                bestArea = a;
-                best = v;
-            }
+static void LFWalkFindPreview(UIView *v, UIView **best, CGFloat *bestArea) {
+    if (!v) return;
+    NSString *cn = NSStringFromClass([v class]);
+    if ([cn rangeOfString:@"PreviewView"].location != NSNotFound &&
+        [cn rangeOfString:@"C27"].location == NSNotFound &&
+        [cn rangeOfString:@"LFPalette"].location == NSNotFound) {
+        CGFloat a = v.bounds.size.width * v.bounds.size.height;
+        if (a > *bestArea) {
+            *bestArea = a;
+            *best = v;
         }
-        for (UIView *s in v.subviews) walk(s);
-    };
-    walk(root);
+    }
+    for (UIView *s in v.subviews) LFWalkFindPreview(s, best, bestArea);
+}
+
+static UIView *LFFindPreview(UIView *root) {
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+    LFWalkFindPreview(root, &best, &bestArea);
     return best;
 }
 
@@ -322,24 +325,25 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
 
 #pragma mark - 拍照转发
 
-static UIView *LFFindShutterView(UIView *root) {
-    __block UIView *best = nil;
-    __block CGFloat bestArea = 0.0;
-    __block void (^walk)(UIView *);
-    walk = ^(UIView *v) {
-        NSString *cn = NSStringFromClass([v class]);
-        if ([cn rangeOfString:@"Shutter"].location != NSNotFound &&
-            [cn rangeOfString:@"LFPalette"].location == NSNotFound &&
-            [cn rangeOfString:@"C27"].location == NSNotFound) {
-            CGFloat a = v.bounds.size.width * v.bounds.size.height;
-            if (a > bestArea) {
-                bestArea = a;
-                best = v;
-            }
+static void LFWalkFindShutter(UIView *v, UIView **best, CGFloat *bestArea) {
+    if (!v) return;
+    NSString *cn = NSStringFromClass([v class]);
+    if ([cn rangeOfString:@"Shutter"].location != NSNotFound &&
+        [cn rangeOfString:@"LFPalette"].location == NSNotFound &&
+        [cn rangeOfString:@"C27"].location == NSNotFound) {
+        CGFloat a = v.bounds.size.width * v.bounds.size.height;
+        if (a > *bestArea) {
+            *bestArea = a;
+            *best = v;
         }
-        for (UIView *s in v.subviews) walk(s);
-    };
-    walk(root);
+    }
+    for (UIView *s in v.subviews) LFWalkFindShutter(s, best, bestArea);
+}
+
+static UIView *LFFindShutterView(UIView *root) {
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+    LFWalkFindShutter(root, &best, &bestArea);
     return best;
 }
 
@@ -438,10 +442,6 @@ static void LFDismissPalette(void) {
 
 #pragma mark - 委托
 
-@interface LFPaletteDelegate : NSObject <LFPalette18ViewDelegate>
-- (void)handleEntryTap;
-@end
-
 @implementation LFPaletteDelegate
 
 - (void)handleEntryTap {
@@ -530,30 +530,30 @@ static void LFSetupFallbackEntry(void) {
 
 // 在原生相机上滑二级菜单里找「滤镜」按钮（CAMFilterButton / 文案含 滤镜·Filters），
 // 在它旁边放一个同尺寸的调色盘按钮；找不到就不动，用悬浮按钮兜底。
-static UIView *LFFindNativeFilterButton(UIView *root) {
-    __block UIView *found = nil;
-    __block void (^walk)(UIView *);
-    walk = ^(UIView *v) {
-        if (found) return;
-        NSString *cn = NSStringFromClass([v class]);
-        if ([cn rangeOfString:@"Filter" options:NSCaseInsensitiveSearch].location != NSNotFound &&
-            [cn rangeOfString:@"C27"].location == NSNotFound &&
-            [v isKindOfClass:[UIControl class]] &&
-            v.bounds.size.width >= 24.0 && v.bounds.size.height >= 24.0) {
-            found = v;
+static void LFWalkFindFilter(UIView *v, UIView **found) {
+    if (!v || *found) return;
+    NSString *cn = NSStringFromClass([v class]);
+    if ([cn rangeOfString:@"Filter" options:NSCaseInsensitiveSearch].location != NSNotFound &&
+        [cn rangeOfString:@"C27"].location == NSNotFound &&
+        [v isKindOfClass:[UIControl class]] &&
+        v.bounds.size.width >= 24.0 && v.bounds.size.height >= 24.0) {
+        *found = v;
+        return;
+    }
+    NSString *label = v.accessibilityLabel ?: @"";
+    if ([label rangeOfString:@"滤镜"].location != NSNotFound ||
+        [label rangeOfString:@"Filters"].location != NSNotFound) {
+        if ([v isKindOfClass:[UIControl class]] || v.gestureRecognizers.count > 0) {
+            *found = v;
             return;
         }
-        NSString *label = v.accessibilityLabel ?: @"";
-        if ([label rangeOfString:@"滤镜"].location != NSNotFound ||
-            [label rangeOfString:@"Filters"].location != NSNotFound) {
-            if ([v isKindOfClass:[UIControl class]] || v.gestureRecognizers.count > 0) {
-                found = v;
-                return;
-            }
-        }
-        for (UIView *s in v.subviews) walk(s);
-    };
-    walk(root);
+    }
+    for (UIView *s in v.subviews) LFWalkFindFilter(s, found);
+}
+
+static UIView *LFFindNativeFilterButton(UIView *root) {
+    UIView *found = nil;
+    LFWalkFindFilter(root, &found);
     return found;
 }
 
