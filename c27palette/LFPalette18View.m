@@ -277,7 +277,7 @@ static NSString *LFNumberString(long v) {
     CGRect track = CGRectMake(0, (b.size.height - trackH) * 0.5, b.size.width, trackH);
     UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:track
                                                       cornerRadius:trackH * 0.5];
-    [ctx saveGState];
+    CGContextSaveGState(ctx);
     [bp addClip];
     UIColor *left = [UIColor colorWithWhite:0.87 alpha:1.0];
     UIColor *right = self.accentColor ?: [UIColor colorWithWhite:0.72 alpha:1.0];
@@ -290,15 +290,15 @@ static NSString *LFNumberString(long v) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGGradientRef gr = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
     if (gr) {
-        CGContextDrawLinearGradient(ctx, gr, CGPointMake(track.minX, 0),
-                                    CGPointMake(track.maxX, 0), 0);
+        CGContextDrawLinearGradient(ctx, gr, CGPointMake(CGRectGetMinX(track), 0),
+                                    CGPointMake(CGRectGetMaxX(track), 0), 0);
         CGGradientRelease(gr);
     }
     CGColorSpaceRelease(cs);
-    [ctx restoreGState];
+    CGContextRestoreGState(ctx);
 
     CGFloat knobR = 11.0;
-    CGFloat kx = track.minX + knobR + self.value * (track.size.width - knobR * 2.0);
+    CGFloat kx = CGRectGetMinX(track) + knobR + self.value * (track.size.width - knobR * 2.0);
     CGFloat ky = CGRectGetMidY(track);
     CGContextSaveGState(ctx);
     CGContextSetShadowWithColor(ctx, CGSizeMake(0, 1), 4.0,
