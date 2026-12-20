@@ -160,6 +160,15 @@ static id LFCoordinator(void) {
     return ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedCoordinator"));
 }
 
+static id LFSharedBus(void) {
+    Class c = objc_getClass("C27FrameBus");
+    if (!c) return nil;
+    if ([c respondsToSelector:sel_registerName("sharedBus")]) {
+        return ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedBus"));
+    }
+    return nil;
+}
+
 // 自带的风格引擎（从 danny 的包中抽出的精简依赖：只保留引擎与配方资源）
 // dlopen 引擎期间临时把 mainBundle.bundleIdentifier 变成别的值：引擎的 __init_offsets
 // 只在它是 com.apple.camera 时才安装一整套 iOS 18 Camera hook（在 iOS 17 上会冲突/崩溃）。
