@@ -261,6 +261,7 @@ static void LFScanJSONObject(id obj, NSInteger depth, NSInteger *outCount, LFJSO
     NSString *album = LFStr(info[MPMediaItemPropertyAlbumTitle]) ?: @"";
     id durObj = info[MPMediaItemPropertyPlaybackDuration];
     double dur = [durObj respondsToSelector:@selector(doubleValue)] ? [durObj doubleValue] : 0.0;
+    if (!isfinite(dur) || dur < 0.0) dur = 0.0;
     NSString *lyrics = LFStr(info[MPMediaItemPropertyLyrics]) ?: @"";
     NSDictionary *snap = @{@"title": title, @"artist": artist, @"album": album,
                            @"duration": @(dur), @"lyrics": lyrics};

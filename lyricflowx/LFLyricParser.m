@@ -236,7 +236,6 @@ static const NSUInteger kLFMaxTextLength = 160;
         if (!lm) continue;
 
         double startMs = [[line substringWithRange:[lm rangeAtIndex:1]] doubleValue];
-        double durMs   = [[line substringWithRange:[lm rangeAtIndex:2]] doubleValue];
         double startS  = startMs / 1000.0;
         if (!isfinite(startS) || startS < 0 || startS > 36000) continue;
         NSString *body = [line substringWithRange:[lm rangeAtIndex:3]];

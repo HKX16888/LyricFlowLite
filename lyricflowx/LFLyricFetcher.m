@@ -501,6 +501,7 @@ static BOOL LFCaptureTitleMatch(NSString *a, NSString *b) {
 }
 
 + (nullable LFLyricTrack *)capturedTrackForTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration {
+    (void)artist;   // 歌名 + 时长已经够认出「App 当前播的这首」，歌手写法两边差太多，不拿它硬卡
     if (!title.length) return nil;
     NSString *wantTitle = LFCaptureNormString(title);
     if (!wantTitle.length) return nil;
