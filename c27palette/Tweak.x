@@ -1117,12 +1117,14 @@ static void LFSetupEntryButton(void) {
 %hook CAMPersistenceController
 
 - (id)_writeJPEGToURL:(id)url withData:(id)data thumbnail:(id)thumbnail properties:(id)properties duringBurst:(BOOL)burst error:(id)error {
+    LFLog(@"persist JPEG: url=%@ bytes=%lu", [url lastPathComponent], (unsigned long)[(id)data length]);
     NSData *baked = LFMaybeRenderPhotoData(data);
     if (baked) data = baked;
     return %orig(url, data, thumbnail, properties, burst, error);
 }
 
 - (id)_writeDataToURL:(id)url withData:(id)data duringBurst:(BOOL)burst error:(id)error {
+    LFLog(@"persist DATA: url=%@ bytes=%lu", [url lastPathComponent], (unsigned long)[(id)data length]);
     NSData *baked = LFMaybeRenderPhotoData(data);
     if (baked) data = baked;
     return %orig(url, data, burst, error);
