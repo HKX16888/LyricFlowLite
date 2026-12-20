@@ -46,6 +46,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 把 "mm:ss.xx" 或 "mm:ss" 解析成秒
 + (NSTimeInterval)timeFromTag:(NSString *)tag;
 
+/// 网易云 YRC / 逐字翻译这类「[起始ms,时长ms](字起点ms,字时长ms,0)字」文本格式。
+/// 它跟 JSON 版 QRC 不是一回事：行首是毫秒对，没有冒号。
++ (BOOL)looksLikeTimedWordText:(NSString *)raw;
++ (nullable LFLyricTrack *)parseTimedWordText:(NSString *)raw;
+
 /// 给一行级时间戳的歌词补一份逐字时间轴（已有真逐字的行不动）。
 /// 从 plist / 缓存之类的「只剩行时间」的副本还原时必须再过一遍，
 /// 否则 words 是空的，卡拉OK 扫光判定 words.count > 1 永远不成立 —— 整首不扫。

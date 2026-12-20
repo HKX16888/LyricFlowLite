@@ -27,6 +27,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 显示双语翻译 / 副歌词
 @property (nonatomic, readonly) BOOL showTranslation;
 
+/// 优先用播放器 App 内同步过来的歌词（网易云 / 酷狗 注入桥抓到的那一份，含逐字）
+@property (nonatomic, readonly) BOOL capturePlayerLyrics;
+
 /// 对唱副声部自动右对齐
 @property (nonatomic, readonly) BOOL duetRightAlign;
 

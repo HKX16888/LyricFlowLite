@@ -88,6 +88,9 @@ static const NSUInteger kLFMaxTextLength = 160;
     } else if ([s hasPrefix:@"{"]) {
         // JSON：可能是网易云 YRC / QQ音乐 QRC
         track = [self parseYRC:s];
+    } else if ([self looksLikeTimedWordText:s]) {
+        // 网易云 YRC / ytlrc：行首是 [起始ms,时长ms]，后面跟 (字起点ms,字时长ms,0)字
+        track = [self parseTimedWordText:s];
     } else {
         track = [self parseLRC:s];
     }
@@ -173,6 +176,110 @@ static const NSUInteger kLFMaxTextLength = 160;
     }
 }
 
+
+#pragma mark - YRC / 逐字翻译文本（[start,dur](wStart,wDur,flag)字）
+
++ (NSString *)decodeEntities:(NSString *)s {
+    if (!s.length) return @"";
+    if ([s rangeOfString:@"&"].location == NSNotFound) return s;
+    NSMutableString *r = [s mutableCopy];
+    [r replaceOccurrencesOfString:@"&amp;"  withString:@"&"  options:0 range:NSMakeRange(0, r.length)];
+    [r replaceOccurrencesOfString:@"&lt;"   withString:@"<"  options:0 range:NSMakeRange(0, r.length)];
+    [r replaceOccurrencesOfString:@"&gt;"   withString:@">"  options:0 range:NSMakeRange(0, r.length)];
+    [r replaceOccurrencesOfString:@"&quot;" withString:@"\"" options:0 range:NSMakeRange(0, r.length)];
+    [r replaceOccurrencesOfString:@"&apos;" withString:@"'"  options:0 range:NSMakeRange(0, r.length)];
+    [r replaceOccurrencesOfString:@"&#39;"  withString:@"'"  options:0 range:NSMakeRange(0, r.length)];
+    return r;
+}
+
++ (BOOL)looksLikeTimedWordText:(NSString *)raw {
+    if (raw.length < 8) return NO;
+    static NSRegularExpression *re = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression regularExpressionWithPattern:@"(?m)^[ \t]*\\[\\d{1,8},\\d{1,8}\\]"
+                                                       options:0 error:nil];
+    });
+    return [re firstMatchInString:raw options:0 range:NSMakeRange(0, raw.length)] != nil;
+}
+
+/// 「作词：某某」这类制作信息行。YRC 里常混在 [0,0] 行里，铺出来会占掉锁屏一行歌词。
++ (BOOL)isCreditText:(NSString *)t {
+    if (t.length == 0 || t.length > 40) return NO;
+    if ([t rangeOfString:@":"].location == NSNotFound && [t rangeOfString:@"："].location == NSNotFound) return NO;
+    static NSArray<NSString *> *kP = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        kP = @[@"作词", @"作曲", @"编曲", @"填词", @"词", @"曲", @"制作", @"监制", @"混音", @"母带",
+               @"录音", @"配唱", @"和声", @"吉他", @"贝斯", @"鼓", @"键盘", @"弦乐", @"出品", @"发行",
+               @"企划", @"统筹", @"宣传", @"封面", @"OP", @"SP", @"Produced", @"Written", @"Composed",
+               @"Arranged", @"Mixed", @"Mastered", @"Lyrics", @"Music"];
+    });
+    for (NSString *p in kP) {
+        if ([t hasPrefix:p]) return YES;
+    }
+    return NO;
+}
+
++ (LFLyricTrack *)parseTimedWordText:(NSString *)s {
+    if (!s.length) return nil;
+    NSRegularExpression *lineRe = [NSRegularExpression regularExpressionWithPattern:@"^\\[(\\d{1,8}),(\\d{1,8})\\](.*)$"
+                                                                           options:0 error:nil];
+    NSRegularExpression *wordRe = [NSRegularExpression regularExpressionWithPattern:@"\\((\\d{1,8}),(\\d{1,8}),\\d+\\)([^\\(]*)"
+                                                                           options:0 error:nil];
+
+    NSMutableArray<LFLyricLine *> *lines = [NSMutableArray array];
+    for (NSString *rawLine in [s componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!line.length || [line hasPrefix:@"{"]) continue;
+        NSTextCheckingResult *lm = [lineRe firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+        if (!lm) continue;
+
+        double startMs = [[line substringWithRange:[lm rangeAtIndex:1]] doubleValue];
+        double durMs   = [[line substringWithRange:[lm rangeAtIndex:2]] doubleValue];
+        double startS  = startMs / 1000.0;
+        if (!isfinite(startS) || startS < 0 || startS > 36000) continue;
+        NSString *body = [line substringWithRange:[lm rangeAtIndex:3]];
+
+        NSArray<NSTextCheckingResult *> *wms = [wordRe matchesInString:body options:0 range:NSMakeRange(0, body.length)];
+        NSMutableString *text = [NSMutableString string];
+        NSMutableArray<LFLyricWord *> *words = [NSMutableArray arrayWithCapacity:wms.count];
+        for (NSTextCheckingResult *wm in wms) {
+            double ws = [[body substringWithRange:[wm rangeAtIndex:1]] doubleValue];
+            double wd = [[body substringWithRange:[wm rangeAtIndex:2]] doubleValue];
+            NSString *wt = [self decodeEntities:[body substringWithRange:[wm rangeAtIndex:3]]];
+            if (!wt.length) continue;
+            LFLyricWord *w = [LFLyricWord new];
+            w.text = wt;
+            // 源里是绝对毫秒，我们这一层的 words.time 一律是「相对本行起点」
+            w.time = MAX(0.0, (ws - startMs) / 1000.0);
+            w.duration = MAX(0.04, wd / 1000.0);
+            [words addObject:w];
+            [text appendString:wt];
+        }
+        if (!wms.count) {
+            // 有些 ytlrc 行没有逐字括号，只有 [start,dur] 纯文本
+            [text appendString:[self decodeEntities:body]];
+        }
+        NSString *plain = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!plain.length || plain.length > 300) continue;
+        if ([plain hasPrefix:@"{"] || [plain hasPrefix:@"<"]) continue;
+        if ([self isCreditText:plain]) continue;
+
+        LFLyricLine *ly = [LFLyricLine new];
+        ly.time = startS;
+        ly.text = plain;
+        if (words.count > 1) ly.words = words;
+        [lines addObject:ly];
+    }
+    if (!lines.count) return nil;
+    [lines sortUsingComparator:^NSComparisonResult(LFLyricLine *a, LFLyricLine *b) {
+        return a.time < b.time ? NSOrderedAscending : a.time > b.time ? NSOrderedDescending : NSOrderedSame;
+    }];
+    LFLyricTrack *track = [LFLyricTrack new];
+    track.lines = lines;
+    return track;
+}
 
 #pragma mark - LRC
 

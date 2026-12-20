@@ -9,7 +9,7 @@ include $(THEOS)/makefiles/common.mk
 BUNDLE_NAME = LyricFlowXPrefs
 
 LyricFlowXPrefs_FILES = LFPRootListController.m LFPChoiceListView.m LFPRefCell.m \
-	LFPNowPlayingController.m ../LFLyricFetcher.m ../LFLyricParser.m
+	LFPNowPlayingController.m ../LFLyricFetcher.m ../LFLyricParser.m ../LFPreferences.m
 LyricFlowXPrefs_INSTALL_PATH = /Library/PreferenceBundles
 LyricFlowXPrefs_FRAMEWORKS = UIKit
 LyricFlowXPrefs_PRIVATE_FRAMEWORKS = Preferences

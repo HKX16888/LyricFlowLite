@@ -37,7 +37,7 @@
 			<key>label</key>
 			<string>歌词匹配</string>
 			<key>footerText</key>
-			<string>歌词按歌名和歌手从三个曲库自动找；找不到或配错了，点进去自己挑一份，挑过之后这首歌就固定用你选的那份。</string>
+			<string>装了网易云 / 酷狗时，直接取它们自己那份歌词（含逐字和翻译），最准；没装或在别处放的歌，按歌名歌手从三个曲库自动找。配错了点进去自己挑一份，挑过之后这首歌固定用你选的那份。</string>
 		</dict>
 		<dict>
 			<key>action</key>
@@ -50,6 +50,22 @@
 			<string>link</string>
 			<key>lfSubtitle</key>
 			<string>用的是哪一份，配错了自己换</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.danny.lyricflowx</string>
+			<key>key</key>
+			<string>capturePlayerLyrics</string>
+			<key>label</key>
+			<string>用播放器内歌词</string>
+			<key>lfKind</key>
+			<string>switch</string>
+			<key>lfSubtitle</key>
+			<string>网易云、酷狗正在显示的那份，带逐字和翻译</string>
 		</dict>
 
 		<dict>

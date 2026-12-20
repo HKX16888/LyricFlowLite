@@ -202,6 +202,8 @@ static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval dura
 @property (nonatomic, strong) LFLyricListView *overlay;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) NSTimer *graceTimer;
+@property (nonatomic, strong) NSTimer *playerReloadTimer;
+@property (nonatomic, copy) NSString *lastTrackSig;
 
 @property (nonatomic, copy) NSString *currentTitle;
 @property (nonatomic, copy) NSString *currentArtist;
@@ -236,6 +238,7 @@ static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval dura
 - (void)attachOverlayIfNeeded;
 - (void)fetchLyricsForCurrent;
 - (void)reloadLyricsAfterOverride;
+- (void)schedulePlayerLyricsReload;
 - (void)timerTickInner;
 
 /// MediaRemote 上报的 elapsed 是否「真的推进了」。
@@ -322,6 +325,16 @@ static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval dura
                              &sLyricsChangedToken, dispatch_get_main_queue(), ^(int token) {
         @try {
             [[LFManager shared] reloadLyricsAfterOverride];
+        } @catch (__unused NSException *e) {}
+    });
+
+    // 注入进网易云 / 酷狗的桥抓到了它们自己那份歌词（逐字、翻译）：
+    // 通知过来稍微等一会儿再重取，合并同一首歌连续几次通知，避免反复铺行闪一下。
+    static int sPlayerLyricsToken = 0;
+    notify_register_dispatch("com.danny.lyricflowx/playerLyricsUpdated",
+                             &sPlayerLyricsToken, dispatch_get_main_queue(), ^(int token) {
+        @try {
+            [[LFManager shared] schedulePlayerLyricsReload];
         } @catch (__unused NSException *e) {}
     });
 
@@ -507,6 +520,17 @@ static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval dura
                 if (t.lines.count) {
                     LFTrace("fetch ok: %lu lines", (unsigned long)t.lines.count);
                     LFRecordMatch(title, artist, duration, t);
+                    // 同一份歌词（注入桥和自动匹配各来一次、或通知重取）别重复铺行，闪
+                    NSString *sig = [NSString stringWithFormat:@"%@|%lu|%.2f|%@|%@",
+                                     t.sourceName ?: @"", (unsigned long)t.lines.count,
+                                     t.lines.firstObject.time,
+                                     t.lines.firstObject.text ?: @"",
+                                     t.lines.lastObject.text ?: @""];
+                    if (s.lastTrackSig && [s.lastTrackSig isEqualToString:sig] && [s.overlay hasLyrics]) {
+                        [s.overlay updateAtTime:[s estimatedElapsed] + s.currentOffset];
+                        return;
+                    }
+                    s.lastTrackSig = sig;
                     LFTrace("render begin");
                     [s.overlay setLyricTrack:t];
                     LFTrace("render end");
@@ -534,6 +558,21 @@ static void LFRecordMatch(NSString *title, NSString *artist, NSTimeInterval dura
     if (!self.currentTitle.length) return;
     LFTrace("override changed: refetch");
     [self fetchLyricsForCurrent];
+}
+
+/// 注入桥抓到了新歌词（网易云 / 酷狗）。同一首歌可能连发好几次（歌词、翻译各一次），
+/// 合并成 0.7 秒后一次重取。
+- (void)schedulePlayerLyricsReload {
+    [self.playerReloadTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.playerReloadTimer = [NSTimer timerWithTimeInterval:0.7 repeats:NO block:^(NSTimer *t) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s.playerReloadTimer = nil;
+        if (!s.currentTitle.length) return;
+        [s reloadLyricsAfterOverride];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.playerReloadTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)scheduleGracefulClear {

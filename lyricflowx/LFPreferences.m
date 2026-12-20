@@ -11,6 +11,7 @@ static NSString * const kKeyDisplayMode        = @"displayMode";
 static NSString * const kKeyDepthBlur          = @"depthBlurEnabled";
 static NSString * const kKeyKaraoke            = @"karaokeWordSweep";
 static NSString * const kKeyShowTranslation    = @"showTranslation";
+static NSString * const kKeyCapturePlayerLyrics = @"capturePlayerLyrics";
 static NSString * const kKeyDuetRightAlign     = @"duetRightAlign";
 static NSString * const kKeyTapLineToSeek      = @"tapLineToSeek";
 static NSString * const kKeyLongPressOffset    = @"longPressOffsetEnabled";
@@ -112,6 +113,7 @@ static void _prefsChanged(CFNotificationCenterRef center, void *observer,
 - (BOOL)depthBlurEnabled      { return [self boolForKey:kKeyDepthBlur defaultValue:YES]; }
 - (BOOL)karaokeWordSweep      { return [self boolForKey:kKeyKaraoke defaultValue:YES]; }
 - (BOOL)showTranslation       { return [self boolForKey:kKeyShowTranslation defaultValue:YES]; }
+- (BOOL)capturePlayerLyrics   { return [self boolForKey:kKeyCapturePlayerLyrics defaultValue:YES]; }
 - (BOOL)duetRightAlign        { return [self boolForKey:kKeyDuetRightAlign defaultValue:YES]; }
 - (BOOL)tapLineToSeek         { return [self boolForKey:kKeyTapLineToSeek defaultValue:YES]; }
 - (BOOL)longPressOffsetEnabled{ return [self boolForKey:kKeyLongPressOffset defaultValue:YES]; }

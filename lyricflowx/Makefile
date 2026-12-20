@@ -23,5 +23,5 @@ LyricFlowX_CFLAGS = -fobjc-arc -Wno-unguarded-availability
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
-SUBPROJECTS += LyricFlowXPrefs
+SUBPROJECTS += LyricFlowXPrefs LyricFlowCapture
 include $(THEOS_MAKE_PATH)/aggregate.mk

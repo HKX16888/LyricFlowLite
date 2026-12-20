@@ -1,4 +1,5 @@
 #import "LFLyricFetcher.h"
+#import "LFPreferences.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 
@@ -43,6 +44,10 @@ static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
 + (NSString *)netEaseArtistName:(NSDictionary *)song;
 + (NSString *)qqSongName:(NSDictionary *)song;
 + (NSString *)qqSingerName:(NSDictionary *)song;
+
+/// 播放器注入同步（网易云 / 酷狗）：读注入桥抓到的「App 自己那份歌词」
++ (nullable LFLyricTrack *)capturedTrackForTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration;
++ (void)mergeCaptureTranslationFromEntries:(NSArray *)entries intoTrack:(LFLyricTrack *)track wantTitle:(NSString *)wantTitle;
 @end
 
 @implementation LFLyricFetcher {
@@ -121,6 +126,20 @@ static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
             if (completion) completion(manual, nil);
             return;
         }
+    }
+
+    // 0.5 播放器内同步：网易云 / 酷狗 注入桥抓到的 App 自己那份歌词。
+    //     这份和 App 里显示的是同一份，有真逐字（网易云 YRC）也有翻译，不会配错歌。
+    if ([LFPreferences shared].capturePlayerLyrics) {
+        @try {
+            LFLyricTrack *cap = [LFLyricFetcher capturedTrackForTitle:title artist:artist duration:duration];
+            if (cap.lines.count >= 2) {
+                cap.sourceTitle = title;
+                cap.sourceArtist = artist;
+                if (completion) completion(cap, nil);
+                return;
+            }
+        } @catch (__unused NSException *e) {}
     }
 
     // 1. 本地缓存
@@ -362,6 +381,190 @@ static NSString * const LFNowPlayingFileName = @".lfx_now_playing.plist";
         if (names.count >= 3) break;
     }
     return names.count ? [names componentsJoinedByString:@"/"] : nil;
+}
+
+#pragma mark - 播放器注入同步（网易云 / 酷狗）
+
+static NSString *LFCaptureStr(id v) {
+    return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
+}
+
+/// 匹配用的归一化：繁转简、去空白、小写。App 里的歌名跟系统 Now Playing 常差全半角空格、繁体。
+static NSString *LFCaptureNormString(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || !s.length) return @"";
+    NSString *simple = [LFLyricFetcher simplifiedString:s];
+    if (!simple.length) return @"";
+    NSMutableString *out = [NSMutableString stringWithCapacity:simple.length];
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSUInteger i = 0; i < simple.length; i++) {
+        unichar c = [simple characterAtIndex:i];
+        if ([ws characterIsMember:c]) continue;
+        if (c == 0xFFFC || c == 0xFFFD) continue;
+        [out appendFormat:@"%C", c];
+    }
+    return out.lowercaseString ?: @"";
+}
+
+static BOOL LFCaptureTitleMatch(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return NO;
+    if ([a isEqualToString:b]) return YES;
+    // 允许「歌名 (Live版)」「歌名 - Remastered」这种后缀差一点；多出太多字的就别硬凑了
+    if (a.length >= 2 && b.length >= 2) {
+        if ([a containsString:b] && a.length - b.length <= 6) return YES;
+        if ([b containsString:a] && b.length - a.length <= 6) return YES;
+    }
+    return NO;
+}
+
+/// 注入桥可能在两处落盘：公共缓存目录，或 App 自己的沙盒缓存目录。
+/// 沙盒那份只能扫容器目录找（文件里自带 bundle，读出来再认）。
++ (NSArray<NSString *> *)captureFilePaths {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    [paths addObject:[LFLyricSupportDir stringByAppendingPathComponent:@"capture_com.netease.cloudmusic.json"]];
+    [paths addObject:[LFLyricSupportDir stringByAppendingPathComponent:@"capture_com.kugou.kugou1002.json"]];
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:@"/var/mobile/Containers/Data/Application" error:NULL];
+        for (NSString *d in dirs) {
+            NSString *p = [NSString stringWithFormat:@"/var/mobile/Containers/Data/Application/%@/Library/Caches/lfx_capture.json", d];
+            if ([fm fileExistsAtPath:p]) [paths addObject:p];
+        }
+    } @catch (__unused NSException *e) {}
+    return paths;
+}
+
++ (nullable LFLyricTrack *)trackFromCaptureEntry:(NSDictionary *)e bundle:(NSString *)bundle {
+    if (![e isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *yrc = LFCaptureStr(e[@"yrc"]);
+    NSString *lrc = LFCaptureStr(e[@"lrc"]);
+    if (yrc.length < 16 && lrc.length < 16) return nil;
+
+    NSString *label = @"播放器·同步";
+    if ([bundle isEqualToString:@"com.netease.cloudmusic"]) label = @"网易云音乐·同步";
+    else if ([bundle isEqualToString:@"com.kugou.kugou1002"]) label = @"酷狗音乐·同步";
+
+    LFLyricTrack *track = nil;
+    if (yrc.length > 16 && [LFLyricParser looksLikeTimedWordText:yrc]) {
+        @try {
+            LFLyricTrack *t = [LFLyricParser parseTimedWordText:yrc];
+            if (t.lines.count >= 2) {
+                // parseTimedWordText 不像 parse: 那样自动补逐字，没有逐字的行（翻译行常见）要补上
+                [LFLyricParser prepareWordTimings:t];
+                track = t;
+                label = [label stringByAppendingString:@" YRC"];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if ((!track || track.lines.count < 2) && lrc.length > 16) {
+        @try {
+            LFLyricTrack *t = [LFLyricParser parse:lrc];
+            if (t.lines.count >= 2) {
+                track = t;
+                label = [label stringByAppendingString:@" LRC"];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if (!track || track.lines.count < 2) return nil;
+
+    track.sourceName = label;
+    track.sourceTitle = LFCaptureStr(e[@"title"]);
+    track.sourceArtist = LFCaptureStr(e[@"artist"]);
+    return track;
+}
+
++ (void)mergeCaptureTranslationFromEntries:(NSArray *)entries intoTrack:(LFLyricTrack *)track wantTitle:(NSString *)wantTitle {
+    if (!track || !track.lines.count) return;
+    BOOL has = NO;
+    for (LFLyricLine *l in track.lines) {
+        if (l.translation.length) { has = YES; break; }
+    }
+    if (has || ![entries isKindOfClass:[NSArray class]]) return;
+
+    NSString *tlyric = nil, *ytlrc = nil;
+    for (NSDictionary *e in entries) {
+        if (![e isKindOfClass:[NSDictionary class]]) continue;
+        NSString *eTitle = LFCaptureNormString(LFCaptureStr(e[@"title"]));
+        if (eTitle.length && wantTitle.length && !LFCaptureTitleMatch(eTitle, wantTitle)) continue;
+        NSString *t = LFCaptureStr(e[@"tlyric"]);
+        if (!tlyric.length && t.length > 8) tlyric = t;
+        NSString *y = LFCaptureStr(e[@"ytlrc"]);
+        if (!ytlrc.length && y.length > 8) ytlrc = y;
+        if (tlyric.length && ytlrc.length) break;
+    }
+    // 翻译优先用标准 LRC 格式的 tlyric（行级对齐最稳），没有再用逐字翻译 ytlrc
+    if (tlyric.length) [[LFLyricFetcher shared] mergeTranslation:tlyric intoTrack:track];
+    BOOL merged = NO;
+    for (LFLyricLine *l in track.lines) {
+        if (l.translation.length) { merged = YES; break; }
+    }
+    if (!merged && ytlrc.length) [[LFLyricFetcher shared] mergeTranslation:ytlrc intoTrack:track];
+}
+
++ (nullable LFLyricTrack *)capturedTrackForTitle:(NSString *)title artist:(NSString *)artist duration:(NSTimeInterval)duration {
+    if (!title.length) return nil;
+    NSString *wantTitle = LFCaptureNormString(title);
+    if (!wantTitle.length) return nil;
+
+    NSMutableArray<NSDictionary *> *roots = [NSMutableArray array];
+    for (NSString *p in [self captureFilePaths]) {
+        @try {
+            NSData *data = [NSData dataWithContentsOfFile:p options:NSDataReadingMappedIfSafe error:nil];
+            if (data.length < 32 || data.length > 6 * 1024 * 1024) continue;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) [roots addObject:obj];
+        } @catch (__unused NSException *e) {}
+    }
+    if (!roots.count) return nil;
+
+    // 最近写入的优先（当前正播放的那个 App 最后写）
+    [roots sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double ta = [a[@"ts"] respondsToSelector:@selector(doubleValue)] ? [a[@"ts"] doubleValue] : 0;
+        double tb = [b[@"ts"] respondsToSelector:@selector(doubleValue)] ? [b[@"ts"] doubleValue] : 0;
+        if (ta > tb) return NSOrderedAscending;
+        if (ta < tb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    double now = CFAbsoluteTimeGetCurrent();
+    for (NSDictionary *root in roots) {
+        @try {
+            double rootTs = [root[@"ts"] respondsToSelector:@selector(doubleValue)] ? [root[@"ts"] doubleValue] : 0;
+            if (rootTs > 0 && now - rootTs > 600.0) continue;   // 十分钟前的残留记录不采信
+            NSDictionary *np = [root[@"nowPlaying"] isKindOfClass:[NSDictionary class]] ? root[@"nowPlaying"] : nil;
+            NSString *npTitle = LFCaptureStr(np[@"title"]);
+            double npDur = [np[@"duration"] respondsToSelector:@selector(doubleValue)] ? [np[@"duration"] doubleValue] : 0;
+
+            BOOL rootIsCurrent = LFCaptureTitleMatch(LFCaptureNormString(npTitle), wantTitle);
+            if (rootIsCurrent && duration > 5 && npDur > 5 && fabs(duration - npDur) > 15.0) rootIsCurrent = NO;
+
+            NSArray *entries = [root[@"entries"] isKindOfClass:[NSArray class]] ? root[@"entries"] : nil;
+            if (!entries.count) continue;
+
+            NSDictionary *primary = nil;
+            for (NSDictionary *e in entries) {
+                if (![e isKindOfClass:[NSDictionary class]]) continue;
+                NSString *yrc = LFCaptureStr(e[@"yrc"]);
+                NSString *lrc = LFCaptureStr(e[@"lrc"]);
+                if (yrc.length < 16 && lrc.length < 16) continue;
+                double eDur = [e[@"duration"] respondsToSelector:@selector(doubleValue)] ? [e[@"duration"] doubleValue] : 0;
+                if (duration > 5 && eDur > 5 && fabs(duration - eDur) > 15.0) continue;
+                NSString *eTitle = LFCaptureStr(e[@"title"]);
+                BOOL entryTitleOK = LFCaptureTitleMatch(LFCaptureNormString(eTitle), wantTitle);
+                if (entryTitleOK || (rootIsCurrent && !eTitle.length)) {
+                    primary = e;
+                    break;
+                }
+            }
+            if (!primary) continue;
+
+            NSString *bundle = LFCaptureStr(root[@"bundle"]);
+            LFLyricTrack *track = [self trackFromCaptureEntry:primary bundle:bundle];
+            if (!track || track.lines.count < 2) continue;
+            [self mergeCaptureTranslationFromEntries:entries intoTrack:track wantTitle:wantTitle];
+            return track;
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
 }
 
 #pragma mark - 翻译合并（按时间对齐）
