@@ -641,7 +641,9 @@ static void LFDismissPalette(void) {
 
 #pragma mark - 右上角入口按钮（iOS 18 风格摄影风格图标，不挡实况）
 
-static __weak UIView *gNativeStyleButton = nil;
+static UIView *gNativeStyleButton = nil;
+static int gEntrySearchAttempts = 0;
+static int gCollectBudget = 0;
 
 // 画 iOS 18 的摄影风格图标：圆角方框 + 3x3 点阵 + 中心实心点（纯白，无圆形底）
 static UIImage *LFCreateStyleIcon(CGFloat size) {
@@ -697,8 +699,12 @@ static UIView *LFSearchStyleButtonInTree(UIView *v) {
                         ([lower rangeOfString:@"photographic"].location != NSNotFound) ||
                         ([lower rangeOfString:@"styles"].location != NSNotFound);
         if (!isLive && (nameHit || labelHit)) {
+            BOOL interactive = [v isKindOfClass:[UIControl class]] ||
+                                v.gestureRecognizers.count > 0 ||
+                                (labelHit && v.isUserInteractionEnabled);
             CGSize sz = v.bounds.size;
-            if (sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0 &&
+            if (interactive &&
+                sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0 &&
                 v.window && !v.hidden && v.alpha > 0.05 &&
                 v != (UIView *)gEntryButton && v != (UIView *)gPaletteView) {
                 return v;
@@ -714,24 +720,27 @@ static UIView *LFSearchStyleButtonInTree(UIView *v) {
 
 static UIView *LFFindNativeStyleButton(UIView *root) {
     if (!gViewfinder || !root) return nil;
-    for (Class c = [gViewfinder class]; c && c != [NSObject class]; c = class_getSuperclass(c)) {
+    // 只查相机视图控制器自己的类层次（到 UIViewController 为止）。
+    // 关键：必须先用 ivar 类型编码过滤非对象 ivar，否则 _overrideUserInterfaceStyle
+    // 这类 NSInteger 被 object_getIvar 当指针发消息会直接让相机闪退（0.4.0 崩溃元凶）。
+    Class stopCls = [UIViewController class];
+    for (Class c = [gViewfinder class]; c && c != stopCls && c != [NSObject class]; c = class_getSuperclass(c)) {
         unsigned int n = 0;
         Ivar *ivars = class_copyIvarList(c, &n);
         for (unsigned int i = 0; i < n; i++) {
             const char *nm = ivar_getName(ivars[i]);
-            if (!nm) continue;
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!nm || !type || type[0] != '@') continue;   // 只处理对象类型
             NSString *lower = [[NSString stringWithUTF8String:nm] lowercaseString];
             if ([lower rangeOfString:@"style"].location == NSNotFound) continue;
             id val = object_getIvar(gViewfinder, ivars[i]);
-            if (val && [val isKindOfClass:[UIView class]]) {
-                UIView *v = (UIView *)val;
-                if ([v isDescendantOfView:root]) {
-                    CGSize sz = v.bounds.size;
-                    if (sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0) {
-                        free(ivars);
-                        return v;
-                    }
-                }
+            if (!val || ![val isKindOfClass:[UIView class]]) continue;
+            UIView *v = (UIView *)val;
+            if (![v isDescendantOfView:root]) continue;
+            CGSize sz = v.bounds.size;
+            if (sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0) {
+                free(ivars);
+                return v;
             }
         }
         free(ivars);
@@ -741,7 +750,8 @@ static UIView *LFFindNativeStyleButton(UIView *root) {
 
 // 收集顶部区域里已有的原生按钮（实况 / 闪光灯 / 上滑箭头等），入口要避开它们
 static void LFCollectTopControls(UIView *v, UIView *root, NSMutableArray<NSValue *> *out, CGFloat topLimit) {
-    if (!v) return;
+    if (!v || gCollectBudget <= 0) return;
+    gCollectBudget--;
     if (v != (UIView *)gEntryButton && v != (UIView *)gPaletteView && v != gNativeStyleButton) {
         NSString *cn = NSStringFromClass([v class]);
         BOOL ours = ([cn rangeOfString:@"LFPalette"].location != NSNotFound) ||
@@ -769,8 +779,9 @@ static CGRect LFEntryFrameForRoot(UIView *root) {
     if (top < 20.0) top = 20.0;
     CGFloat right = insets.right;
 
-    // 1) 找到原生摄影风格按钮：顶替它的位置，并把原生按钮藏起来
-    if (!gNativeStyleButton) {
+    // 1) 找到原生摄影风格按钮：顶替它的位置，并把原生按钮藏起来（最多尝试 10 次，避免每次布局都扫全树）
+    if (!gNativeStyleButton && gEntrySearchAttempts < 10) {
+        gEntrySearchAttempts++;
         UIView *found = LFFindNativeStyleButton(root);
         if (found) {
             gNativeStyleButton = found;
@@ -795,6 +806,7 @@ static CGRect LFEntryFrameForRoot(UIView *root) {
 
     // 2) 否则放右上角，并避开顶部已有的原生按钮（实况为首要避让对象）
     NSMutableArray<NSValue *> *avoid = [NSMutableArray array];
+    gCollectBudget = 500;
     LFCollectTopControls(root, root, avoid, top + 96.0);
     CGFloat startX = W - right - 6.0 - side;
     CGFloat y = top + 2.0;
@@ -871,6 +883,7 @@ static void LFSetupEntryButton(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     gViewfinder = self;
+    gEntrySearchAttempts = 0;
     LFEnsurePaletteChrome();
     LFSetupEntryButton();
 }
