@@ -415,52 +415,57 @@ static UIView *LFFindPreview(UIView *root) {
     return best;
 }
 
-// 沿 root -> 预览视图 链，隐藏链上每一层的兄弟视图（除调色盘自身），关闭时恢复。
-// 找不到预览链时什么都不隐藏，避免把取景也藏掉变黑屏。
-static void LFSetPaletteChromeHidden(BOOL hide) {
-    UIView *root = gViewfinder ? gViewfinder.view : nil;
-    if (hide) {
-        if (!gHiddenRecords) gHiddenRecords = [NSMutableArray array];
-        [gHiddenRecords removeAllObjects];
-        if (!root) return;
-
-        UIView *preview = LFFindPreview(root);
-        NSMutableArray<UIView *> *chain = [NSMutableArray array];
-        BOOL valid = NO;
-        if (preview) {
-            for (UIView *v = preview; v; v = v.superview) {
-                [chain insertObject:v atIndex:0];
-                if (v == root) { valid = YES; break; }
-            }
-        }
-        if (!valid) {
-            LFLog(@"preview chain invalid, skip hiding native chrome");
-            LFHideDannyPreview();
+// 打开调色盘时隐藏原生控件。
+// 只藏「按钮类小控件」和网格/水平仪这类纯装饰层，绝不碰预览视图及其祖先，
+// 也不再整链隐藏兄弟——面板本身是全屏黑底+取景窗镂空，洞外的控件本来就看不见。
+static void LFCollectControlsToHide(UIView *v, UIView *root, NSSet<UIView *> *previewAncestors) {
+    if (!v) return;
+    if (v == (UIView *)gPaletteView || v == (UIView *)gEntryButton) return;   // 不进入我们自己的视图
+    NSString *cn = NSStringFromClass([v class]);
+    if ([cn hasPrefix:@"LFPalette"] || [cn rangeOfString:@"C27"].location != NSNotFound) return; // danny 的另由 LFHideDannyPreview 处理
+    if (v != root && ![previewAncestors containsObject:v]) {
+        CGSize sz = v.bounds.size;
+        BOOL isControl = [v isKindOfClass:[UIControl class]];
+        BOOL smallLabeled = (sz.width > 0.5 && sz.height > 0.5 &&
+                             sz.width <= 120.0 && sz.height <= 120.0 &&
+                             v.accessibilityLabel.length > 0);
+        NSString *lc = [cn lowercaseString];
+        BOOL gridOrLevel = ([lc rangeOfString:@"grid"].location != NSNotFound ||
+                            [lc rangeOfString:@"level"].location != NSNotFound);
+        BOOL overlaySmall = ([lc rangeOfString:@"overlay"].location != NSNotFound) &&
+                            !(sz.width >= root.bounds.size.width * 0.9 &&
+                              sz.height >= root.bounds.size.height * 0.5);
+        if (!v.hidden && (isControl || smallLabeled || gridOrLevel || overlaySmall)) {
+            if (!gHiddenRecords) gHiddenRecords = [NSMutableArray array];
+            [gHiddenRecords addObject:@[ v, @(v.hidden) ]];
+            v.hidden = YES;
             return;
         }
-        // 只隐藏「链上每层父视图里、除通向预览的那个子视图以外」的兄弟。
-        // 注意：链的最后一环是预览视图本身，绝不能去隐藏它的子视图——
-        // 0.3.0 打开后整屏黑就是因为把预览容器（CAMPreviewView）里真正出画面的子视图也藏了。
-        for (NSUInteger i = 0; i + 1 < chain.count; i++) {
-            UIView *ancestor = chain[i];
-            UIView *next = chain[i + 1];
-            for (UIView *sub in [ancestor.subviews copy]) {
-                if (sub == gPaletteView || sub == next) continue;
-                if (sub.hidden) continue;
-                NSString *cn = NSStringFromClass([sub class]);
-                // 其它「Preview」相关视图也不藏，避免误伤真正的取景画面
-                if ([cn rangeOfString:@"Preview" options:NSCaseInsensitiveSearch].location != NSNotFound &&
-                    [cn rangeOfString:@"C27"].location == NSNotFound) {
-                    continue;
-                }
-                [gHiddenRecords addObject:@[ sub, @(sub.hidden) ]];
-                sub.hidden = YES;
+    }
+    for (UIView *s in [v.subviews copy]) {
+        LFCollectControlsToHide(s, root, previewAncestors);
+    }
+}
+
+static void LFSetPaletteChromeHidden(BOOL hide) {
+    UIView *root = gViewfinder ? gViewfinder.view : nil;
+    if (!gHiddenRecords) gHiddenRecords = [NSMutableArray array];
+    if (hide) {
+        [gHiddenRecords removeAllObjects];
+        if (!root) return;
+        UIView *preview = LFFindPreview(root);
+        NSMutableSet<UIView *> *ancestors = [NSMutableSet set];
+        if (preview) {
+            for (UIView *v = preview; v; v = v.superview) {
+                [ancestors addObject:v];
+                if (v == root) break;
             }
         }
+        LFCollectControlsToHide(root, root, ancestors);
         LFHideDannyPreview();
-        LFLog(@"hidden %lu native views (preview kept: %@)",
+        LFLog(@"hidden %lu native controls (preview: %@)",
               (unsigned long)gHiddenRecords.count,
-              NSStringFromClass([preview class]));
+              preview ? NSStringFromClass([preview class]) : @"none");
     } else {
         for (NSArray *rec in gHiddenRecords) {
             UIView *v = rec[0];
@@ -473,61 +478,142 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
 
 #pragma mark - 拍照转发
 
-static void LFWalkFindShutter(UIView *v, UIView **best, CGFloat *bestArea) {
+static void LFWalkGatherShutters(UIView *v, NSMutableArray<UIView *> *out) {
     if (!v) return;
     NSString *cn = NSStringFromClass([v class]);
-    if ([cn rangeOfString:@"Shutter"].location != NSNotFound &&
-        [cn rangeOfString:@"LFPalette"].location == NSNotFound &&
-        [cn rangeOfString:@"C27"].location == NSNotFound) {
-        CGFloat a = v.bounds.size.width * v.bounds.size.height;
-        if (a > *bestArea) {
-            *bestArea = a;
-            *best = v;
-        }
+    if ([cn rangeOfString:@"LFPalette"].location == NSNotFound &&
+        [cn rangeOfString:@"C27"].location == NSNotFound &&
+        [cn rangeOfString:@"Shutter" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        [out addObject:v];
     }
-    for (UIView *s in v.subviews) LFWalkFindShutter(s, best, bestArea);
+    for (UIView *s in v.subviews) LFWalkGatherShutters(s, out);
 }
 
-static UIView *LFFindShutterView(UIView *root) {
-    UIView *best = nil;
-    CGFloat bestArea = 0.0;
-    LFWalkFindShutter(root, &best, &bestArea);
-    return best;
+// viewfinder 上的快门控件（shutterControl 属性 / _shutterControl ivar）
+static id LFViewfinderShutterControl(void) {
+    if (!gViewfinder) return nil;
+    if ([gViewfinder respondsToSelector:sel_registerName("shutterControl")]) {
+        id c = LFMsg0(gViewfinder, "shutterControl");
+        if (c && [c isKindOfClass:[UIView class]]) return c;
+    }
+    NSArray<NSString *> *keys = @[ @"_shutterControl", @"_dynamicShutterControl", @"_shutterButton" ];
+    for (NSString *k in keys) {
+        @try {
+            id c = [gViewfinder valueForKey:k];
+            if (c && [c isKindOfClass:[UIView class]]) return c;
+        } @catch (__unused NSException *e) {}
+    }
+    for (Class cls = [gViewfinder class]; cls && cls != [UIViewController class] && cls != [NSObject class]; cls = class_getSuperclass(cls)) {
+        unsigned int n = 0;
+        Ivar *ivars = class_copyIvarList(cls, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *nm = ivar_getName(ivars[i]);
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!nm || !type || type[0] != '@') continue;
+            NSString *lower = [[NSString stringWithUTF8String:nm] lowercaseString];
+            if ([lower rangeOfString:@"shutter"].location == NSNotFound) continue;
+            id val = object_getIvar(gViewfinder, ivars[i]);
+            if (val && [val isKindOfClass:[UIView class]]) {
+                free(ivars);
+                return val;
+            }
+        }
+        free(ivars);
+    }
+    return nil;
+}
+
+// 对对象调用第一个能响应的 selector；返回是否调用了
+static BOOL LFInvokeSelector(id obj, NSArray<NSString *> *names) {
+    if (!obj) return NO;
+    for (NSString *name in names) {
+        SEL s = NSSelectorFromString(name);
+        if (![obj respondsToSelector:s]) continue;
+        ((void (*)(id, SEL))objc_msgSend)(obj, s);
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL LFTriggerShutterView(UIView *v) {
+    if (!v) return NO;
+    NSString *cn = NSStringFromClass([v class]);
+    // 1) 快门按钮类：直接按 UIControl 的按钮事件触发（CAMShutterButton 等是 UIButton/UIControl）
+    if ([v isKindOfClass:[UIControl class]]) {
+        UIControl *c = (UIControl *)v;
+        [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+        LFLog(@"capture: sendActions TouchUpInside -> %@", cn);
+        return YES;
+    }
+    // 2) 非 UIControl：试快门控件的内部方法
+    NSArray<NSString *> *sels = @[
+        @"handleTouchUpInside", @"_handleTouchUpInside", @"handleTouchUp",
+        @"_handleTouchUp", @"shutterButtonTouchUpInside", @"_shutterButtonTouchUpInside",
+        @"handleShutterButtonTapped", @"_handleShutterButtonTapped",
+        @"takePicture", @"_takePicture", @"capturePhoto"
+    ];
+    if (LFInvokeSelector(v, sels)) {
+        LFLog(@"capture: invoked method on %@", cn);
+        return YES;
+    }
+    return NO;
 }
 
 static void LFForwardCapture(void) {
     UIView *root = gViewfinder ? gViewfinder.view : nil;
-    UIView *shutter = root ? LFFindShutterView(root) : nil;
+    NSMutableArray<UIView *> *cands = [NSMutableArray array];
+    if (root) LFWalkGatherShutters(root, cands);
+    UIView *vcShutter = (UIView *)LFViewfinderShutterControl();
+    if (vcShutter && ![cands containsObject:vcShutter]) [cands insertObject:vcShutter atIndex:0];
 
-    if ([shutter isKindOfClass:[UIControl class]]) {
-        [(UIControl *)shutter sendActionsForControlEvents:UIControlEventTouchUpInside];
+    NSMutableString *desc = [NSMutableString string];
+    for (UIView *v in cands) [desc appendFormat:@"%@[%dx%d] ", NSStringFromClass([v class]), (int)v.bounds.size.width, (int)v.bounds.size.height];
+    LFLog(@"capture: candidates=[%@]", desc);
+
+    // 优先顺序：类名含 ShutterButton 的控件 > vc 的快门控件内部的小按钮 > 小尺寸快门 UIControl > 其它
+    UIView *best = nil;
+    NSInteger bestScore = 0;
+    NSMutableArray<UIView *> *pool = [cands mutableCopy];
+    if (vcShutter && ![pool containsObject:vcShutter]) [pool addObject:vcShutter];
+    for (UIView *v in pool) {
+        if (v == root) continue;
+        NSString *cn = NSStringFromClass([v class]);
+        CGFloat area = v.bounds.size.width * v.bounds.size.height;
+        NSInteger score = 0;
+        if ([cn rangeOfString:@"ShutterButton" options:NSCaseInsensitiveSearch].location != NSNotFound) score += 1000;
+        if ([v isKindOfClass:[UIControl class]]) score += 200;
+        if (area > 0 && area < 22000) score += 100;         // 真正按钮一般 ≤ 150x150
+        if (area > 0 && area > 90000) score -= 300;         // 大容器（整条快门控制条）排后
+        if (score > bestScore) { bestScore = score; best = v; }
+    }
+    // 若最优是个容器（非 UIControl 且面积大），在里面找小 UIControl 先触发
+    if (best) {
+        if (![best isKindOfClass:[UIControl class]]) {
+            NSMutableArray<UIView *> *inner = [NSMutableArray array];
+            LFWalkGatherShutters(best, inner);
+            for (UIView *s in inner) {
+                if ([s isKindOfClass:[UIControl class]] && s.bounds.size.width <= 160.0 && s.bounds.size.height <= 160.0) {
+                    LFTriggerShutterView(s);
+                    return;
+                }
+            }
+        }
+        if (LFTriggerShutterView(best)) return;
+    }
+
+    // 退路 1：对 vc 上的快门控件再试方法
+    if (vcShutter && LFInvokeSelector(vcShutter, @[ @"handleTouchUpInside", @"handleTouchUp", @"takePicture", @"capturePhoto" ])) {
+        LFLog(@"capture: invoked vcShutter method");
         return;
     }
-
-    NSArray<NSString *> *viewSels = @[
-        @"takePicture", @"handleTouchUp", @"_handleTouchUp",
-        @"_handleShutterButtonTapped", @"handleShutterButtonTapped",
-        @"_shutterButtonTouchUpInside", @"shutterButtonTouchUpInside"
-    ];
-    for (NSString *name in viewSels) {
-        SEL s = NSSelectorFromString(name);
-        if (shutter && [shutter respondsToSelector:s]) {
-            ((void (*)(id, SEL))objc_msgSend)(shutter, s);
-            return;
-        }
+    // 退路 2：让 viewfinder 自己拍
+    if (LFInvokeSelector(gViewfinder, @[ @"capturePhoto", @"_capturePhoto", @"takePicture", @"_takePicture",
+                                          @"captureStillImage", @"_captureStillImage",
+                                          @"_handleShutterButtonTapped", @"handleShutterButtonTapped" ])) {
+        LFLog(@"capture: invoked viewfinder fallback");
+        return;
     }
-
-    NSArray<NSString *> *vcSels = @[
-        @"capturePhoto", @"takePicture", @"captureStillImage",
-        @"_handleShutterButtonTapped", @"handleShutterButtonTapped"
-    ];
-    for (NSString *name in vcSels) {
-        SEL s = NSSelectorFromString(name);
-        if (gViewfinder && [gViewfinder respondsToSelector:s]) {
-            ((void (*)(id, SEL))objc_msgSend)(gViewfinder, s);
-            return;
-        }
-    }
+    LFLog(@"capture: no shutter target found");
 }
 
 #pragma mark - 调色盘生命周期
@@ -641,9 +727,11 @@ static void LFDismissPalette(void) {
 
 #pragma mark - 右上角入口按钮（iOS 18 风格摄影风格图标，不挡实况）
 
-static UIView *gNativeStyleButton = nil;
-static int gEntrySearchAttempts = 0;
+// 入口按钮固定在相机顶部一处位置（不跟随二级菜单里的原生「摄影风格」按钮移动）
 static int gCollectBudget = 0;
+static BOOL gEntryCachedValid = NO;
+static CGSize gEntryCachedRootSize = {0.0, 0.0};
+static CGRect gEntryCachedFrame = {{0, 0}, {0, 0}};
 
 // 画 iOS 18 的摄影风格图标：圆角方框 + 3x3 点阵 + 中心实心点（纯白，无圆形底）
 static UIImage *LFCreateStyleIcon(CGFloat size) {
@@ -683,76 +771,11 @@ static UIImage *LFCreateStyleIcon(CGFloat size) {
     }];
 }
 
-// 原生 iOS 17 相机的「摄影风格」按钮：按 ivar 名 + 视图树（类名/无障碍标签）找
-static UIView *LFSearchStyleButtonInTree(UIView *v) {
-    if (!v) return nil;
-    NSString *cn = NSStringFromClass([v class]);
-    BOOL ours = ([cn rangeOfString:@"LFPalette"].location != NSNotFound) ||
-                ([cn rangeOfString:@"C27"].location != NSNotFound);
-    if (!ours) {
-        NSString *label = v.accessibilityLabel ?: @"";
-        NSString *lower = [label lowercaseString];
-        BOOL isLive = ([label rangeOfString:@"实况"].location != NSNotFound) ||
-                      ([lower rangeOfString:@"live"].location != NSNotFound);
-        BOOL nameHit = ([cn rangeOfString:@"Style" options:NSCaseInsensitiveSearch].location != NSNotFound);
-        BOOL labelHit = ([label rangeOfString:@"摄影风格"].location != NSNotFound) ||
-                        ([lower rangeOfString:@"photographic"].location != NSNotFound) ||
-                        ([lower rangeOfString:@"styles"].location != NSNotFound);
-        if (!isLive && (nameHit || labelHit)) {
-            BOOL interactive = [v isKindOfClass:[UIControl class]] ||
-                                v.gestureRecognizers.count > 0 ||
-                                (labelHit && v.isUserInteractionEnabled);
-            CGSize sz = v.bounds.size;
-            if (interactive &&
-                sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0 &&
-                v.window && !v.hidden && v.alpha > 0.05 &&
-                v != (UIView *)gEntryButton && v != (UIView *)gPaletteView) {
-                return v;
-            }
-        }
-    }
-    for (UIView *s in v.subviews) {
-        UIView *r = LFSearchStyleButtonInTree(s);
-        if (r) return r;
-    }
-    return nil;
-}
-
-static UIView *LFFindNativeStyleButton(UIView *root) {
-    if (!gViewfinder || !root) return nil;
-    // 只查相机视图控制器自己的类层次（到 UIViewController 为止）。
-    // 关键：必须先用 ivar 类型编码过滤非对象 ivar，否则 _overrideUserInterfaceStyle
-    // 这类 NSInteger 被 object_getIvar 当指针发消息会直接让相机闪退（0.4.0 崩溃元凶）。
-    Class stopCls = [UIViewController class];
-    for (Class c = [gViewfinder class]; c && c != stopCls && c != [NSObject class]; c = class_getSuperclass(c)) {
-        unsigned int n = 0;
-        Ivar *ivars = class_copyIvarList(c, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            const char *nm = ivar_getName(ivars[i]);
-            const char *type = ivar_getTypeEncoding(ivars[i]);
-            if (!nm || !type || type[0] != '@') continue;   // 只处理对象类型
-            NSString *lower = [[NSString stringWithUTF8String:nm] lowercaseString];
-            if ([lower rangeOfString:@"style"].location == NSNotFound) continue;
-            id val = object_getIvar(gViewfinder, ivars[i]);
-            if (!val || ![val isKindOfClass:[UIView class]]) continue;
-            UIView *v = (UIView *)val;
-            if (![v isDescendantOfView:root]) continue;
-            CGSize sz = v.bounds.size;
-            if (sz.width >= 16.0 && sz.height >= 16.0 && sz.width <= 90.0 && sz.height <= 90.0) {
-                free(ivars);
-                return v;
-            }
-        }
-        free(ivars);
-    }
-    return LFSearchStyleButtonInTree(root);
-}
-
 // 收集顶部区域里已有的原生按钮（实况 / 闪光灯 / 上滑箭头等），入口要避开它们
 static void LFCollectTopControls(UIView *v, UIView *root, NSMutableArray<NSValue *> *out, CGFloat topLimit) {
     if (!v || gCollectBudget <= 0) return;
     gCollectBudget--;
-    if (v != (UIView *)gEntryButton && v != (UIView *)gPaletteView && v != gNativeStyleButton) {
+    if (v != (UIView *)gEntryButton && v != (UIView *)gPaletteView) {
         NSString *cn = NSStringFromClass([v class]);
         BOOL ours = ([cn rangeOfString:@"LFPalette"].location != NSNotFound) ||
                     ([cn rangeOfString:@"C27"].location != NSNotFound);
@@ -773,43 +796,25 @@ static void LFCollectTopControls(UIView *v, UIView *root, NSMutableArray<NSValue
 
 static CGRect LFEntryFrameForRoot(UIView *root) {
     const CGFloat side = 44.0;
-    CGFloat W = root.bounds.size.width;
+    CGSize rootSize = root.bounds.size;
+    if (gEntryCachedValid && CGSizeEqualToSize(rootSize, gEntryCachedRootSize)) {
+        return gEntryCachedFrame;
+    }
+
+    CGFloat W = rootSize.width;
     UIEdgeInsets insets = root.safeAreaInsets;
     CGFloat top = insets.top;
     if (top < 20.0) top = 20.0;
     CGFloat right = insets.right;
 
-    // 1) 找到原生摄影风格按钮：顶替它的位置，并把原生按钮藏起来（最多尝试 10 次，避免每次布局都扫全树）
-    if (!gNativeStyleButton && gEntrySearchAttempts < 10) {
-        gEntrySearchAttempts++;
-        UIView *found = LFFindNativeStyleButton(root);
-        if (found) {
-            gNativeStyleButton = found;
-            LFLog(@"native style button: %@ frame=%@",
-                  NSStringFromClass([found class]),
-                  NSStringFromCGRect([found convertRect:found.bounds toView:root]));
-        }
-    }
-    UIView *native = gNativeStyleButton;
-    if (native) {
-        native.hidden = YES;
-        native.userInteractionEnabled = NO;
-        if ([native isDescendantOfView:root]) {
-            CGRect nr = [native convertRect:native.bounds toView:root];
-            if (nr.size.width > 1.0 && nr.size.height > 1.0) {
-                CGFloat cx = CGRectGetMidX(nr);
-                CGFloat cy = CGRectGetMidY(nr);
-                return CGRectMake(cx - side * 0.5, cy - side * 0.5, side, side);
-            }
-        }
-    }
-
-    // 2) 否则放右上角，并避开顶部已有的原生按钮（实况为首要避让对象）
+    // 固定放右上角，并避开顶部已有的原生按钮（实况 / 闪光灯 / 上滑箭头等）。
+    // 不再顶替原生「摄影风格」按钮——它在 iOS 17 的上滑二级菜单里，跟着它走按钮会跳到下面。
     NSMutableArray<NSValue *> *avoid = [NSMutableArray array];
     gCollectBudget = 500;
     LFCollectTopControls(root, root, avoid, top + 96.0);
     CGFloat startX = W - right - 6.0 - side;
     CGFloat y = top + 2.0;
+    CGRect chosen = CGRectMake(startX, y, side, side);
     for (int k = 0; k < 5; k++) {
         CGRect cand = CGRectMake(startX - k * (side + 2.0), y, side, side);
         BOOL hit = NO;
@@ -817,9 +822,12 @@ static CGRect LFEntryFrameForRoot(UIView *root) {
             CGRect r = [val CGRectValue];
             if (CGRectIntersectsRect(cand, CGRectInset(r, -3.0, -3.0))) { hit = YES; break; }
         }
-        if (!hit) return cand;
+        if (!hit) { chosen = cand; break; }
     }
-    return CGRectMake(startX, y, side, side);
+    gEntryCachedRootSize = rootSize;
+    gEntryCachedFrame = chosen;
+    gEntryCachedValid = YES;
+    return chosen;
 }
 
 static void LFLayoutEntryButton(void) {
@@ -846,7 +854,7 @@ static void LFSetupEntryButton(void) {
         [gEntryButton removeFromSuperview];
         gEntryButton = nil;
     }
-    gNativeStyleButton = nil;
+    gEntryCachedValid = NO;
 
     // iOS 18 的样子：无底色无边框的小图标（44pt 热区、27pt 图标），不再是大圆钮
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -883,7 +891,7 @@ static void LFSetupEntryButton(void) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     gViewfinder = self;
-    gEntrySearchAttempts = 0;
+    gEntryCachedValid = NO;
     LFEnsurePaletteChrome();
     LFSetupEntryButton();
 }
