@@ -551,8 +551,12 @@ static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
     return [outData copy];
 }
 
+// 0.8.1 安全版：先彻底关闭写盘 Metal 烘焙（0.7/0.8 拍照闪退且无照片，优先保证照片能保存）
+static BOOL gLFStillBakeEnabled = NO;
+
 static NSData *LFMaybeRenderPhotoData(id dataObj) {
     LFBakeGuardCheck();
+    if (!gLFStillBakeEnabled) return nil;
     if (gBakeDisabled) return nil;
     if (![dataObj isKindOfClass:[NSData class]]) return nil;
     NSData *data = (NSData *)dataObj;
@@ -611,6 +615,7 @@ static UIImage *LFWarmupTestImage(void) {
 static void LFStartWarmupIfNeeded(void) {
     static BOOL sScheduled = NO;
     LFBakeGuardCheck();
+    if (!gLFStillBakeEnabled) return;
     if (sScheduled || gBakeDisabled) return;
     sScheduled = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
