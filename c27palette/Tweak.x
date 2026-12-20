@@ -117,6 +117,15 @@ static void LFInstallConfigPatches(void) {
     LFForceBoolGetter(cfg, "customExifEnabled", NO);
 }
 
+static void LFEnsureAttached(void) {
+    id coord = LFCoordinator();
+    if (!coord || !gViewfinder) return;
+    id vc = ((id (*)(id, SEL))objc_msgSend)(coord, sel_registerName("viewfinderVC"));
+    if (!vc) {
+        ((void (*)(id, SEL, id))objc_msgSend)(coord, sel_registerName("attachToViewfinder:"), gViewfinder);
+    }
+}
+
 static void LFEnforceLegacyChrome(void) {
     LFInstallConfigPatches();
     id coord = LFCoordinator();
@@ -148,6 +157,7 @@ static void LFOpenPalette(void) {
     if (!root) return;
 
     LFInstallConfigPatches();
+    LFEnsureAttached();
 
     Class padCls = objc_getClass("C27StylePadView");
     if (!padCls) return;

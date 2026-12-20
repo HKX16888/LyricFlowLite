@@ -1,5 +1,5 @@
 {
     Filter = {
-        Bundles = ( "com.apple.camera", "com.apple.mobileslideshow" );
+        Bundles = ( "com.apple.camera" );
     };
 }
