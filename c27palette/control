@@ -4,6 +4,12 @@ Description: 独立打包的第三代摄影风格调色盘，不再依赖 danny 
  本包已内置调色盘所需的风格引擎与配方/渐变资源（只保留调色盘部分，去掉 Chrome 布局、
  液态玻璃、专业手动控制、直方图、EXIF、背景混音、偏好面板等其它模块），请先卸载
  原版 com.danny.camera27port 再安装本包。
+ 0.8.0：取景窗实时变色 + 普通拍照不再闪退 + 调色盘内快门可拍 + 参考 iOS 18 调色手感：
+  加载引擎时临时屏蔽其自带的 iOS 18 相机 hook（iOS 17 上冲突元凶）；自己挂
+  AVCaptureVideoDataOutput 抽帧喂 FrameBus，按纹理宽高比 aspect-fill 对齐 Metal 预览层
+  （修掉拉伸畸变）；标准风格自动隐藏预览层；调色盘快门优先直调 viewfinder 拍照流程；
+  写盘烘焙改为先缩到最长边 2016 渲染再放大回原尺寸，降低显存峰值；标记与日志改到 App
+  沙盒 Caches（沙盒内一定可写，崩溃自保护真正生效）。
  0.7.1：修复拍完照闪退/相册没照片：写盘烘焙改为带崩溃自保护（上次烘焙崩溃则本次自动跳过，
   相机照常存图）、分步日志（bake: render/encode/ok）与异常捕获；打开调色盘时后台预热 Metal
   渲染管线，避免拍后写盘时首次编译着色器；渲染串行化防并发。
@@ -24,4 +30,4 @@ Depends: mobilesubstrate, firmware (>= 16.0)
 Conflicts: com.danny.camera27port
 Replaces: com.danny.camera27port
 Architecture: iphoneos-arm64
-Version: 0.7.1
+Version: 0.8.0

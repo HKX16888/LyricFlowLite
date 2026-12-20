@@ -1,13 +1,14 @@
-// Camera27PaletteHost 0.7.1（独立精简版）
+// Camera27PaletteHost 0.8.0（独立精简版）
 // 不再依赖 danny 的 Camera 27.3 移植版安装包：
 //   - 本包自带精简后的风格引擎（Camera27Engine.dylib）与调色盘配方/渐变资源
-//   - 启动时 dlopen 引擎并立刻覆盖 C27Config 布尔开关，关闭 Chrome / 液态玻璃 /
-//     专业控制 / 直方图 / EXIF / 背景混音等全部其它模块
-//   - 屏蔽引擎对原生控件显隐的改写（防止 iOS 17 二级菜单错乱）
-//   - 隐藏引擎的实时预览层（iOS 17 上会畸变），取景由原生预览负责
+//   - 启动时 dlopen 引擎（临时改掉 mainBundle.bundleIdentifier，屏蔽引擎自带的
+//     iOS 18 相机 hook，避免它在 iOS 17 上崩溃/改写原生控件/增加相册观察者）
+//   - 自己挂载实时预览：AVCaptureVideoDataOutput 抽帧 → C27FrameBus →
+//     C27StylePreviewView(Metal) 叠加在原生取景窗上，取景窗实时变色
 //   - 拍后在 CAMPersistenceController 写文件前把当前风格烘焙进照片像素
-//     （0.7.1：带崩溃自保护标记与分步日志；调色盘打开时后台预热 Metal 管线）
-//   - 自绘 iOS 18 风格调色盘（LFPalette18View），入口与原生实况按钮同一行，
+//     （先缩到最长边 2016 渲染再高质量放大回原尺寸，控制 Metal 显存峰值；
+//       标记/日志写在 App 沙盒 Caches，保证崩溃自保护可靠生效）
+//   - 自绘 iOS 18 风格调色盘（LFPalette18View），入口与原生实况按钮同一行
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -18,6 +19,8 @@
 #import <dlfcn.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <stdlib.h>
+#include <math.h>
 #import "LFPalette18View.h"
 
 @interface CAMViewfinderViewController : UIViewController
@@ -27,6 +30,17 @@
 @end
 
 @interface C27CameraCoordinator : NSObject
+@end
+
+@interface LFPalettePreviewClipView : UIView
+@end
+
+// 自己挂的取景抽帧器：AVCaptureVideoDataOutput → C27FrameBus（实时预览的输入）
+@interface LFTapRelay : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, strong) AVCaptureVideoDataOutput *output;
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, assign) BOOL attached;
+@property (nonatomic, assign) unsigned long frames;
 @end
 
 @interface LFPaletteDelegate : NSObject <LFPalette18ViewDelegate>
@@ -41,6 +55,19 @@ static UIButton *gEntryButton = nil;
 static LFPaletteDelegate *gDelegate = nil;
 static NSMutableArray *gHiddenRecords = nil;
 
+// 实时预览
+static UIView *gPreviewClip = nil;
+static UIView *gStylePreviewView = nil;
+static LFTapRelay *gTapRelay = nil;
+static __unsafe_unretained AVCaptureVideoPreviewLayer *gNativePreviewLayer = nil;
+static volatile int gPreviewPaused = 0;
+static CGSize gPreviewTexSize = {3.0, 4.0};
+static BOOL gFrontCamera = NO;
+static double gLastPreviewLayoutLog = 0.0;
+static volatile BOOL gStyleRenderActive = YES;
+static volatile long gPreviewFrames = 0;
+static __weak AVCaptureSession *gTapSession = nil;
+
 static NSString *gCurCast = nil;
 static long gTexPreset = 0;
 static float gTexIntensity = 0.0f;
@@ -52,8 +79,32 @@ static void LFDismissPalette(void);
 static void LFEnsurePaletteChrome(void);
 static void LFLayoutEntryButton(void);
 static id LFSharedStore(void);
+static id LFSharedBus(void);
+static void LFEnsurePreviewPipeline(void);
+static void LFLayoutStylePreview(void);
+static BOOL LFCurrentStyleIsActive(void);
+static void LFRefreshStylePreviewVisibility(void);
 
-#pragma mark - 日志（排障用，写入 /var/mobile/Library/Caches/C27Palette.log）
+#pragma mark - 日志与标记（写在 App 沙盒 Caches 里，沙盒内一定可写）
+
+static NSString *LFCacheDir(void) {
+    static NSString *dir = nil;
+    if (!dir) {
+        NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        NSString *base = paths.firstObject;
+        if (base.length == 0) base = NSTemporaryDirectory();
+        dir = [base copy];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                    withIntermediateDirectories:YES
+                                                     attributes:nil
+                                                          error:NULL];
+    }
+    return dir;
+}
+
+static NSString *LFCacheFile(NSString *name) {
+    return [LFCacheDir() stringByAppendingPathComponent:name];
+}
 
 static void LFLog(NSString *fmt, ...) {
     va_list ap;
@@ -61,11 +112,18 @@ static void LFLog(NSString *fmt, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
-    const char *path = "/var/mobile/Library/Caches/C27Palette.log";
-    FILE *f = fopen(path, "a");
+    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return;
+    FILE *f = fopen(LFCacheFile(@"C27Palette.log").UTF8String, "a");
     if (f) {
-        fputs(line.UTF8String, f);
+        fwrite(d.bytes, 1, d.length, f);
         fclose(f);
+    }
+    // 尽量在常见路径也留一份（沙盒外通常没权限，失败忽略）
+    FILE *f2 = fopen("/var/mobile/Library/Caches/C27Palette.log", "a");
+    if (f2) {
+        fwrite(d.bytes, 1, d.length, f2);
+        fclose(f2);
     }
 }
 
@@ -102,6 +160,29 @@ static id LFCoordinator(void) {
 }
 
 // 自带的风格引擎（从 danny 的包中抽出的精简依赖：只保留引擎与配方资源）
+// dlopen 引擎期间临时把 mainBundle.bundleIdentifier 变成别的值：引擎的 __init_offsets
+// 只在它是 com.apple.camera 时才安装一整套 iOS 18 Camera hook（在 iOS 17 上会冲突/崩溃）。
+// 这些 hook 我们不需要：实时预览与写盘烘焙由本 tweak 自己做。
+static IMP gOrigBundleIdentifierIMP = NULL;
+static volatile int gEngineBootstrapping = 0;
+
+static NSString *LFBundleIdentifierBootstrap(id self, SEL _cmd) {
+    if (gEngineBootstrapping && self == [NSBundle mainBundle]) return @"com.hkx.c27palette.bootstrap";
+    if (gOrigBundleIdentifierIMP) return ((id (*)(id, SEL))gOrigBundleIdentifierIMP)(self, _cmd);
+    return nil;
+}
+
+static void LFInstallBundleIdentifierGuard(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class bcls = objc_getClass("NSBundle");
+    Method m = bcls ? class_getInstanceMethod(bcls, sel_registerName("bundleIdentifier")) : NULL;
+    if (!m) return;
+    gOrigBundleIdentifierIMP = method_setImplementation(m, (IMP)LFBundleIdentifierBootstrap);
+    installed = YES;
+    LFLog(@"engine bootstrap: bundleIdentifier guard installed");
+}
+
 static void LFLoadEngineIfNeeded(void) {
     if (objc_getClass("C27Config")) return;
     const char *paths[] = {
@@ -109,35 +190,33 @@ static void LFLoadEngineIfNeeded(void) {
         "/var/jb/Library/MobileSubstrate/DynamicLibraries/Camera27Port.dylib",
         NULL
     };
+    LFInstallBundleIdentifierGuard();
+    gEngineBootstrapping = 1;
     for (int i = 0; paths[i]; i++) {
         void *h = dlopen(paths[i], RTLD_NOW | RTLD_GLOBAL);
         if (h) {
-            LFLog(@"engine loaded: %s", paths[i]);
+            gEngineBootstrapping = 0;
+            LFLog(@"engine loaded (native camera hooks suppressed): %s", paths[i]);
             return;
         }
         const char *err = dlerror();
         LFLog(@"engine dlopen failed: %s (%s)", paths[i], err ? err : "?");
     }
+    gEngineBootstrapping = 0;
 }
 
 // ---- 引擎类方法直接覆盖（引擎是后 dlopen 的，Logos %hook 可能因类尚未加载而失效）----
 
-static void LFHideDannyPreview(void);
+static void LFHideDannyChromeOnly(void);
 
 static void LFCoordApplyLegacyChrome(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    LFHideDannyPreview();
+    (void)_cmd;
+    (void)self;
+    LFHideDannyChromeOnly();
 }
 static void LFCoordBringNative(id self, SEL _cmd, id arg) {
-    (void)self; (void)_cmd; (void)arg;
-    LFHideDannyPreview();
-}
-static void LFPreviewRefresh(id self, SEL _cmd) {
-    (void)_cmd;
-    UIView *v = (UIView *)self;
-    v.hidden = YES;
-    v.alpha = 0.0;
-    v.userInteractionEnabled = NO;
+    (void)_cmd; (void)self; (void)arg;
+    LFHideDannyChromeOnly();
 }
 // 引擎原本在拍后把待处理照片入队，再由相册变更观察者异步重渲染并写成
 // PHContentEditingOutput 编辑版本。相机 App 通常只有「仅添加照片」权限，
@@ -147,34 +226,27 @@ static void LFCoordIgnorePendingStill(id self, SEL _cmd, id photo) {
 }
 
 static void LFInstallEngineOverrides(void) {
+    static BOOL installed = NO;
+    if (installed) return;
     Class coord = objc_getClass("C27CameraCoordinator");
     if (coord) {
+        installed = YES;
         Method m1 = class_getInstanceMethod(coord, sel_registerName("applyLegacyChromeVisibility"));
         if (m1) method_setImplementation(m1, (IMP)LFCoordApplyLegacyChrome);
         Method m2 = class_getInstanceMethod(coord, sel_registerName("bringNativeCoreControlsToFrontIfNeeded:"));
         if (m2) method_setImplementation(m2, (IMP)LFCoordBringNative);
         Method m3 = class_getInstanceMethod(coord, sel_registerName("recordPendingStillFromPhoto:"));
         if (m3) method_setImplementation(m3, (IMP)LFCoordIgnorePendingStill);
-        LFLog(@"coordinator overrides installed");
-    }
-    Class spvCls = objc_getClass("C27StylePreviewView");
-    if (spvCls) {
-        Method mr = class_getInstanceMethod(spvCls, sel_registerName("refreshVisibility"));
-        if (mr) method_setImplementation(mr, (IMP)LFPreviewRefresh);
-        LFLog(@"preview refresh override installed");
+        // 注意：不再覆盖 C27StylePreviewView 的 refreshVisibility，让引擎自己的
+        // needsLivePreviewPass / addConsumer 逻辑正常工作，取景窗才能实时变色。
+        LFLog(@"coordinator overrides installed (preview kept alive)");
     }
 }
 
-// 屏蔽引擎的实时预览层（iOS 17 上画面畸变/色块拉伸）
-static void LFHideDannyPreview(void) {
+// 只藏引擎自带的新版 chrome 浮层，同样不碰实时预览层
+static void LFHideDannyChromeOnly(void) {
     id coord = LFCoordinator();
     if (!coord) return;
-    UIView *spv = (UIView *)LFMsg0(coord, "stylePreviewView");
-    if (spv) {
-        spv.hidden = YES;
-        spv.alpha = 0.0;
-        spv.userInteractionEnabled = NO;
-    }
     UIView *chrome = (UIView *)LFMsg0(coord, "chromeOverlay");
     if (chrome) {
         chrome.hidden = YES;
@@ -203,7 +275,9 @@ static void LFApplyStyle(NSString *cast, float tone, float color, float intensit
             sel_registerName("setActiveCast:toneBias:colorBias:castIntensity:texturePreset:textureIntensity:textureGrain:"),
             cast ? cast : @"Standard", tone, color, intensity, preset, texIntensity, grain);
     }
-    LFHideDannyPreview();
+    gStyleRenderActive = LFCurrentStyleIsActive();
+    LFHideDannyChromeOnly();
+    LFRefreshStylePreviewVisibility();
     if (persist && cfg) {
         ((void (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("synchronize"));
     }
@@ -219,9 +293,9 @@ static void LFApplyStyle(NSString *cast, float tone, float color, float intensit
 static BOOL gBakeDisabled = NO;
 static BOOL gBakeGuardDone = NO;
 static id gBakeLock = nil;
-static NSString *const kLFBakeRunningPath = @"/var/mobile/Library/Caches/C27.bake.running";
-static NSString *const kLFBakeFailedPath = @"/var/mobile/Library/Caches/C27.bake.failed";
-static NSString *const kLFNoBakePath = @"/var/mobile/Library/Caches/C27.nobake";
+static NSString *LFBakeRunningPath(void) { return LFCacheFile(@"C27.bake.running"); }
+static NSString *LFBakeFailedPath(void) { return LFCacheFile(@"C27.bake.failed"); }
+static NSString *LFNoBakePath(void) { return LFCacheFile(@"C27.nobake"); }
 
 static double LFFileAge(NSString *path) {
     struct stat st;
@@ -241,42 +315,52 @@ static void LFBakeGuardCheck(void) {
     gBakeGuardDone = YES;
     if (!gBakeLock) gBakeLock = [[NSObject alloc] init];
 
-    if (access(kLFNoBakePath.UTF8String, F_OK) == 0) {
+    if (access(LFNoBakePath().UTF8String, F_OK) == 0) {
         gBakeDisabled = YES;
         LFLog(@"bake: disabled (C27.nobake present)");
         return;
     }
-    if (access(kLFBakeRunningPath.UTF8String, F_OK) == 0) {
-        NSString *step = [NSString stringWithContentsOfFile:kLFBakeRunningPath
+    if (access(LFBakeRunningPath().UTF8String, F_OK) == 0) {
+        NSString *step = [NSString stringWithContentsOfFile:LFBakeRunningPath()
                                                   encoding:NSUTF8StringEncoding
                                                      error:NULL];
         LFLog(@"bake: previous session died during bake/warmup step=[%@]", step ?: @"?");
-        LFMarkerClear(kLFBakeRunningPath);
-        LFMarkerWrite(kLFBakeFailedPath,
+        LFMarkerClear(LFBakeRunningPath());
+        LFMarkerWrite(LFBakeFailedPath(),
                       [NSString stringWithFormat:@"%.0f", [[NSDate date] timeIntervalSince1970]]);
     }
-    double age = LFFileAge(kLFBakeFailedPath);
-    if (age >= 0.0 && age < 6.0 * 3600.0) {
+    double age = LFFileAge(LFBakeFailedPath());
+    if (age >= 0.0 && age < 15.0 * 60.0) {
         gBakeDisabled = YES;
         LFLog(@"bake: recent failure %.0fs ago -> disabled this session (camera still saves photos)",
               age);
     }
 }
 
-// 把当前风格应用到一张照片数据（HEIC/HEIF/JPEG）上，返回重新编码后的数据；
-// 不需要调色或不是支持的图片格式时返回 nil（调用方原样写盘）。
-static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
-    if (data.length < 128) return nil;
+// 按目标尺寸高质量缩放 CGImage（RGBA8，小图渲染 / 放大回原尺寸都用它）
+static CGImageRef LFCreateScaledImage(CGImageRef src, size_t w, size_t h) {
+    if (!src || w == 0 || h == 0) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), src);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
+}
 
+// 读当前配置判断风格是否真的需要出图（与渲染器 needsLivePreviewPass 的判定一致）
+static BOOL LFCurrentStyleIsActive(void) {
     id cfg = LFConfig();
-    id renderer = LFRenderer();
-    if (!cfg || !renderer) return nil;
-
+    if (!cfg) return NO;
     NSString *cast = LFMsg0(cfg, "activeStyleCast");
     if (![cast isKindOfClass:[NSString class]] || cast.length == 0) cast = @"Standard";
     float tone = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("styleToneBias"));
     float color = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("styleColorBias"));
-    float intensity = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("stylePaletteIntensity"));
     long preset = ((long (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("texturePreset"));
     float texInt = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("textureIntensity"));
     float grain = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("textureGrain"));
@@ -305,7 +389,28 @@ static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
     } else {
         grainActive = (grain > 0.001f);
     }
-    if (!paletteActive && !texActive && !grainActive) return nil;
+    return paletteActive || texActive || grainActive;
+}
+
+// 把当前风格应用到一张照片数据（HEIC/HEIF/JPEG）上，返回重新编码后的数据；
+// 不需要调色或不是支持的图片格式时返回 nil（调用方原样写盘）。
+static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
+    if (data.length < 128) return nil;
+
+    id cfg = LFConfig();
+    id renderer = LFRenderer();
+    if (!cfg || !renderer) return nil;
+
+    NSString *cast = LFMsg0(cfg, "activeStyleCast");
+    if (![cast isKindOfClass:[NSString class]] || cast.length == 0) cast = @"Standard";
+    float tone = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("styleToneBias"));
+    float color = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("styleColorBias"));
+    float intensity = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("stylePaletteIntensity"));
+    long preset = ((long (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("texturePreset"));
+    float texInt = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("textureIntensity"));
+    float grain = ((float (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("textureGrain"));
+
+    if (!LFCurrentStyleIsActive()) return nil;
 
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) return nil;
@@ -331,8 +436,29 @@ static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
         CFRelease(src);
         return nil;
     }
-    UIImage *inImage = [UIImage imageWithCGImage:srcImg];
+    // 控制 Metal 显存峰值：最长边超过 2016 先缩到 2016（约原图 1/2 边长）交给引擎渲染，渲染后再高质量放大回原尺寸
+    const size_t kLFMaxRenderSide = 2016;
+    size_t rw = pw, rh = ph;
+    CGImageRef renderSrc = NULL;
+    if (MAX(pw, ph) > kLFMaxRenderSide) {
+        if (pw >= ph) {
+            rw = kLFMaxRenderSide;
+            rh = (size_t)llround((double)ph * (double)kLFMaxRenderSide / (double)pw);
+        } else {
+            rh = kLFMaxRenderSide;
+            rw = (size_t)llround((double)pw * (double)kLFMaxRenderSide / (double)ph);
+        }
+        if (rw > 0 && rh > 0) renderSrc = LFCreateScaledImage(srcImg, rw, rh);
+    }
+    BOOL downscaled = (renderSrc != NULL);
+    if (!renderSrc) {
+        rw = pw;
+        rh = ph;
+        renderSrc = CGImageRetain(srcImg);
+    }
     CGImageRelease(srcImg);
+    UIImage *inImage = [UIImage imageWithCGImage:renderSrc];
+    CGImageRelease(renderSrc);
 
     id coord = LFCoordinator();
     BOOL front = NO;
@@ -353,14 +479,14 @@ static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
         }
     }
 
-    LFMarkerWrite(kLFBakeRunningPath, @"bake:render");
+    LFMarkerWrite(LFBakeRunningPath(), @"bake:render");
     NSDate *t0 = [NSDate date];
     UIImage *outImage = ((UIImage *(*)(id, SEL, id, id, id, id, id,
                                        float, float, float, long, float, float, BOOL, BOOL))objc_msgSend)(
         renderer,
         sel_registerName("renderStillImage:personMatte:skinMatte:skyMatte:castName:toneBias:colorBias:castIntensity:texturePreset:textureIntensity:textureGrain:isFrontCamera:isNightMode:"),
         inImage, nil, nil, nil, cast, tone, color, intensity, preset, texInt, grain, front, night);
-    LFMarkerWrite(kLFBakeRunningPath, @"bake:encode");
+    LFMarkerWrite(LFBakeRunningPath(), @"bake:encode");
     double renderMs = -[t0 timeIntervalSinceNow] * 1000.0;
     CGImageRef outCG = outImage ? outImage.CGImage : NULL;
     if (!outCG || outCG == inImage.CGImage) {
@@ -368,13 +494,25 @@ static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
         LFLog(@"bake: render returned input cast=%@ (%.0fms)", cast, renderMs);
         return nil;
     }
-    LFLog(@"bake: render ok %.0fms cast=%@", renderMs, cast);
+    LFLog(@"bake: render ok %.0fms cast=%@ render=%zux%zu%s", renderMs, cast, rw, rh,
+          downscaled ? " (downscaled)" : "");
+
+    CGImageRef finalCG = CGImageRetain(outCG);
+    if (downscaled && (rw != pw || rh != ph)) {
+        CGImageRef up = LFCreateScaledImage(outCG, pw, ph);
+        if (up) {
+            CGImageRelease(finalCG);
+            finalCG = up;
+        } else {
+            LFLog(@"bake: upscale failed, keep %zux%zu", rw, rh);
+        }
+    }
 
     NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
     NSMutableData *outData = [NSMutableData data];
     CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)outData, type, 1, NULL);
     if (dest) {
-        CGImageDestinationAddImage(dest, outCG, (__bridge CFDictionaryRef)props);
+        CGImageDestinationAddImage(dest, finalCG, (__bridge CFDictionaryRef)props);
     }
     BOOL ok = dest && CGImageDestinationFinalize(dest);
     if (dest) CFRelease(dest);
@@ -385,11 +523,12 @@ static NSData *LFMaybeRenderPhotoDataInner(NSData *data) {
         fallbackJPEG = YES;
         dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)outData, CFSTR("public.jpeg"), 1, NULL);
         if (dest) {
-            CGImageDestinationAddImage(dest, outCG, (__bridge CFDictionaryRef)props);
+            CGImageDestinationAddImage(dest, finalCG, (__bridge CFDictionaryRef)props);
             ok = CGImageDestinationFinalize(dest);
             CFRelease(dest);
         }
     }
+    CGImageRelease(finalCG);
     CFRelease(src);
     if (!ok || outData.length == 0) {
         LFLog(@"bake: encode failed cast=%@ type=%@", cast, typeStr);
@@ -418,7 +557,7 @@ static NSData *LFMaybeRenderPhotoData(id dataObj) {
                 result = nil;
             }
         }
-        LFMarkerClear(kLFBakeRunningPath);
+        LFMarkerClear(LFBakeRunningPath());
     }
     return result;
 }
@@ -473,7 +612,7 @@ static void LFStartWarmupIfNeeded(void) {
                         id cfg = LFConfig();
                         id renderer = LFRenderer();
                         if (!cfg || !renderer) return;
-                        if (access(kLFBakeRunningPath.UTF8String, F_OK) == 0) return;   // 已有烘焙在跑
+                        if (access(LFBakeRunningPath().UTF8String, F_OK) == 0) return;   // 已有烘焙在跑
                         UIImage *test = LFWarmupTestImage();
                         if (!test) return;
 
@@ -498,7 +637,7 @@ static void LFStartWarmupIfNeeded(void) {
                         }
                         if ([cast isEqualToString:@"Standard"]) cast = @"BrightPop";
 
-                        LFMarkerWrite(kLFBakeRunningPath, @"warmup:render");
+                        LFMarkerWrite(LFBakeRunningPath(), @"warmup:render");
                         NSDate *t0 = [NSDate date];
                         UIImage *out = ((UIImage *(*)(id, SEL, id, id, id, id, id,
                                                       float, float, float, long, float, float, BOOL, BOOL))objc_msgSend)(
@@ -511,7 +650,7 @@ static void LFStartWarmupIfNeeded(void) {
                     } @catch (NSException *e) {
                         LFLog(@"warmup: exception %@: %@", e.name, e.reason);
                     }
-                    LFMarkerClear(kLFBakeRunningPath);
+                    LFMarkerClear(LFBakeRunningPath());
                 }
             }
         });
@@ -566,29 +705,303 @@ static void LFEnsureAttached(void) {
     }
 }
 
-static void LFEnsurePreviewHiddenNow(void) {
-    LFHideDannyPreview();
+#pragma mark - 实时预览管线（自己抽帧 → C27FrameBus → C27StylePreviewView）
+
+static id LFValueForKeySafe(id obj, NSString *key) {
+    if (!obj || key.length == 0) return nil;
+    @try {
+        return [obj valueForKey:key];
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+static AVCaptureSession *LFFindSessionInObject(id obj, int depth) {
+    if (!obj || depth < 0) return nil;
+    if ([obj isKindOfClass:[AVCaptureSession class]]) return (AVCaptureSession *)obj;
+    for (Class c = [obj class]; c && c != [NSObject class]; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        Ivar *ivars = class_copyIvarList(c, &n);
+        if (!ivars) continue;
+        for (unsigned int i = 0; i < n; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;
+            id val = object_getIvar(obj, ivars[i]);
+            if (!val) continue;
+            if ([val isKindOfClass:[AVCaptureSession class]]) {
+                free(ivars);
+                return (AVCaptureSession *)val;
+            }
+            if (depth > 0) {
+                NSString *cn = NSStringFromClass([val class]);
+                if ([cn rangeOfString:@"Capture" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [cn rangeOfString:@"Engine" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    AVCaptureSession *s = LFFindSessionInObject(val, depth - 1);
+                    if (s) {
+                        free(ivars);
+                        return s;
+                    }
+                }
+            }
+        }
+        free(ivars);
+    }
+    return nil;
+}
+
+static id LFCaptureEngineFromViewfinder(void) {
+    if (!gViewfinder) return nil;
+    id ctrl = LFValueForKeySafe(gViewfinder, @"_captureController");
+    if (!ctrl) ctrl = LFValueForKeySafe(gViewfinder, @"captureController");
+    if (!ctrl) return nil;
+    id engine = LFValueForKeySafe(ctrl, @"_captureEngine");
+    if (!engine) engine = LFValueForKeySafe(ctrl, @"captureEngine");
+    return engine;
+}
+
+static AVCaptureSession *LFFindCaptureSession(void) {
+    if (!gViewfinder) return nil;
+    id engine = LFCaptureEngineFromViewfinder();
+    if (engine) {
+        id s = LFValueForKeySafe(engine, @"_captureSession");
+        if (!s) s = LFValueForKeySafe(engine, @"captureSession");
+        if ([s isKindOfClass:[AVCaptureSession class]]) return (AVCaptureSession *)s;
+        AVCaptureSession *found = LFFindSessionInObject(engine, 1);
+        if (found) return found;
+    }
+    return LFFindSessionInObject(gViewfinder, 2);
+}
+
+static BOOL LFCurrentDeviceIsFront(void) {
+    id engine = LFCaptureEngineFromViewfinder();
+    id dev = engine ? LFValueForKeySafe(engine, @"currentCameraDevice") : nil;
+    if (!dev) dev = engine ? LFValueForKeySafe(engine, @"_currentCameraDevice") : nil;
+    if ([dev isKindOfClass:[AVCaptureDevice class]]) {
+        return ((AVCaptureDevice *)dev).position == AVCaptureDevicePositionFront;
+    }
+    return gFrontCamera;
+}
+
+@implementation LFTapRelay
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("com.hkx.c27palette.tap", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (BOOL)attachToSession:(AVCaptureSession *)session {
+    if (!session) return NO;
+    if (self.output && [session.outputs containsObject:self.output]) {
+        self.attached = YES;
+        return YES;
+    }
+    if (!self.output) {
+        AVCaptureVideoDataOutput *out = [[AVCaptureVideoDataOutput alloc] init];
+        out.alwaysDiscardsLateVideoFrames = YES;
+        NSArray<NSNumber *> *fmts = out.availableVideoPixelFormatTypes;
+        OSType chosen = 0;
+        for (NSNumber *n in fmts) {
+            if (n.unsignedIntValue == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) { chosen = n.unsignedIntValue; break; }
+        }
+        if (!chosen) {
+            for (NSNumber *n in fmts) {
+                if (n.unsignedIntValue == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) { chosen = n.unsignedIntValue; break; }
+            }
+        }
+        if (!chosen && fmts.count > 0) chosen = fmts.firstObject.unsignedIntValue;
+        if (chosen) {
+            out.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(chosen) };
+        }
+        [out setSampleBufferDelegate:self queue:self.queue];
+        self.output = out;
+        LFLog(@"preview tap: created VideoDataOutput fmt=0x%x", chosen);
+    }
+    if (![session.outputs containsObject:self.output]) {
+        BOOL ok = NO;
+        [session beginConfiguration];
+        if ([session canAddOutput:self.output]) {
+            [session addOutput:self.output];
+            ok = YES;
+        }
+        [session commitConfiguration];
+        if (!ok) {
+            LFLog(@"preview tap: canAddOutput=NO");
+            return NO;
+        }
+        LFLog(@"preview tap: added output to session (outputs=%lu)", (unsigned long)session.outputs.count);
+    }
+    for (AVCaptureConnection *c in self.output.connections) {
+        if (c.supportsVideoOrientation) {
+            c.videoOrientation = AVCaptureVideoOrientationPortrait;
+        }
+    }
+    self.attached = YES;
+    return YES;
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    (void)output;
+    if (!sampleBuffer) return;
+    if (gPreviewPaused) return;
+    if (!gStyleRenderActive) return;
+
+    BOOL front = NO;
+    NSArray<AVCaptureInputPort *> *ports = connection.inputPorts;
+    if (ports.count > 0) {
+        AVCaptureInputPort *p = ports.firstObject;
+        if ([p respondsToSelector:sel_registerName("sourceDevice")]) {
+            AVCaptureDevice *d = ((AVCaptureDevice *(*)(id, SEL))objc_msgSend)(p, sel_registerName("sourceDevice"));
+            if ([d isKindOfClass:[AVCaptureDevice class]]) front = (d.position == AVCaptureDevicePositionFront);
+        }
+    }
+    gFrontCamera = front;
+
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (pb) {
+        size_t w = CVPixelBufferGetWidth(pb);
+        size_t h = CVPixelBufferGetHeight(pb);
+        if (w > 0 && h > 0) {
+            // 引擎 ingest 会对 width > height 的横向缓冲转 90°，预览纹理的显示尺寸按竖屏算
+            CGSize ts = (w > h) ? CGSizeMake((CGFloat)h, (CGFloat)w) : CGSizeMake((CGFloat)w, (CGFloat)h);
+            if (!CGSizeEqualToSize(ts, gPreviewTexSize)) gPreviewTexSize = ts;
+        }
+    }
+
+    id bus = LFSharedBus();
+    if (!bus) return;
+    ((void (*)(id, SEL, CMSampleBufferRef, BOOL))objc_msgSend)(
+        bus, sel_registerName("ingestSampleBuffer:isFrontCamera:"), sampleBuffer, front);
+
+    long f = ++gPreviewFrames;
+    if (f == 1 || f % 300 == 0) {
+        LFLog(@"preview tap: frames=%ld tex=%.0fx%.0f front=%d", f, gPreviewTexSize.width, gPreviewTexSize.height, front ? 1 : 0);
+    }
+}
+
+@end
+
+// 对齐/挂载引擎的 Metal 预览层（带按纹理宽高比的 aspect-fill 铺满裁剪，修掉拉伸畸变）
+static void LFLayoutStylePreview(void) {
+    UIView *root = gViewfinder ? gViewfinder.view : nil;
+    if (!root) return;
     id coord = LFCoordinator();
-    if (!coord) return;
-    UIView *spv = (UIView *)LFMsg0(coord, "stylePreviewView");
-    if (spv && !spv.hidden) {
+    UIView *spv = coord ? (UIView *)LFMsg0(coord, "stylePreviewView") : nil;
+    if (!spv) spv = gStylePreviewView;
+    UIView *native = nil;
+    if (spv.superview) {
+        native = spv.superview;   // 引擎 coordinator 已挂好，直接沿用它的预览容器
+    } else {
+        native = LFFindPreview(root);
+    }
+    if (!native) return;
+
+    if (!spv) {
+        Class spvCls = objc_getClass("C27StylePreviewView");
+        if (!spvCls) return;
+        spv = [[spvCls alloc] initWithFrame:native.bounds];
+        spv.userInteractionEnabled = NO;
+        [native addSubview:spv];
+        if (coord && LFResponds(coord, "setStylePreviewView:")) {
+            ((void (*)(id, SEL, id))objc_msgSend)(coord, sel_registerName("setStylePreviewView:"), spv);
+        }
+        LFLog(@"preview: created own C27StylePreviewView");
+    }
+    if (spv.superview != native) {
+        [spv removeFromSuperview];
+        [native addSubview:spv];
+        LFLog(@"preview: parented stylePreviewView -> %@", NSStringFromClass([native class]));
+    }
+    gStylePreviewView = spv;
+    gNativePreviewLayer = nil;
+    native.clipsToBounds = YES;
+
+    CGSize ts = gPreviewTexSize;
+    if (ts.width < 1.0 || ts.height < 1.0) ts = CGSizeMake(3.0, 4.0);
+    CGRect b = native.bounds;
+    if (b.size.width < 1.0 || b.size.height < 1.0) return;
+    CGFloat scale = MAX(b.size.width / ts.width, b.size.height / ts.height);
+    CGFloat w = ts.width * scale;
+    CGFloat h = ts.height * scale;
+    CGRect f = CGRectMake(CGRectGetMidX(b) - w * 0.5, CGRectGetMidY(b) - h * 0.5, w, h);
+    if (!CGRectEqualToRect(spv.frame, f)) spv.frame = f;
+    spv.userInteractionEnabled = NO;
+    spv.layer.masksToBounds = YES;
+
+    if ([spv respondsToSelector:sel_registerName("refreshVisibility")]) {
+        ((void (*)(id, SEL))objc_msgSend)(spv, sel_registerName("refreshVisibility"));
+    }
+    if (gStyleRenderActive) {
+        if (spv.hidden) spv.hidden = NO;
+        spv.alpha = 1.0;
+    } else {
         spv.hidden = YES;
         spv.alpha = 0.0;
     }
+
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (now - gLastPreviewLayoutLog > 5.0) {
+        gLastPreviewLayoutLog = now;
+        LFLog(@"preview layout: native=%s bounds=%.0fx%.0f frame=%.0fx%.0f tex=%.0fx%.0f hidden=%d active=%d frames=%ld attached=%d",
+              NSStringFromClass([native class]).UTF8String, b.size.width, b.size.height, w, h,
+              ts.width, ts.height, spv.hidden ? 1 : 0, gStyleRenderActive ? 1 : 0,
+              (long)gPreviewFrames, gTapRelay.attached ? 1 : 0);
+    }
+}
+
+static void LFRefreshStylePreviewVisibility(void) {
+    if ([NSThread isMainThread]) {
+        LFLayoutStylePreview();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LFLayoutStylePreview();
+        });
+    }
+}
+
+static void LFEnsurePreviewPipeline(void) {
+    if (!gViewfinder) return;
+    if (!objc_getClass("C27Config")) return;
+    LFEnsureAttached();
+    gStyleRenderActive = LFCurrentStyleIsActive();
+    gFrontCamera = LFCurrentDeviceIsFront();
+
+    if (!gTapRelay) {
+        gTapRelay = [[LFTapRelay alloc] init];
+    }
+    if (!gTapSession) {
+        AVCaptureSession *s = LFFindCaptureSession();
+        if (s) gTapSession = s;
+    }
+    AVCaptureSession *session = gTapSession;
+    if (session && session.isRunning) {
+        AVCaptureVideoDataOutput *out = gTapRelay.output;
+        if (!out || ![session.outputs containsObject:out]) {
+            __weak AVCaptureSession *weakSession = session;
+            dispatch_async(gTapRelay.queue, ^{
+                AVCaptureSession *strongSession = weakSession;
+                if (strongSession) [gTapRelay attachToSession:strongSession];
+            });
+        }
+    }
+    LFLayoutStylePreview();
 }
 
 static void LFEnsurePaletteChrome(void) {
     LFLoadEngineIfNeeded();
     LFInstallEngineOverrides();
     LFInstallConfigPatches();
-    LFEnsureAttached();
-    LFEnsurePreviewHiddenNow();
+    LFEnsurePreviewPipeline();
 }
 
 static void LFSchedulePreviewGuard(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        LFEnsurePreviewHiddenNow();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+        LFEnsurePreviewPipeline();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             LFSchedulePreviewGuard();
         });
@@ -729,7 +1142,9 @@ static UIView *LFFindPreview(UIView *root) {
             }
         }
     }
-    if (best) {
+    static __unsafe_unretained UIView *lastLogged = nil;
+    if (best && best != lastLogged) {
+        lastLogged = best;
         LFLog(@"preview candidate: %s layer=%s area=%.0f subviews=%lu",
               NSStringFromClass([best class]).UTF8String,
               NSStringFromClass([best.layer class]).UTF8String,
@@ -785,7 +1200,7 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
             }
         }
         LFCollectControlsToHide(root, root, ancestors);
-        LFHideDannyPreview();
+        LFHideDannyChromeOnly();
         LFLog(@"hidden %lu native controls (preview: %@)",
               (unsigned long)gHiddenRecords.count,
               preview ? NSStringFromClass([preview class]) : @"none");
@@ -883,6 +1298,30 @@ static BOOL LFTriggerShutterView(UIView *v) {
 }
 
 static void LFForwardCapture(void) {
+    // 0) 最可靠：直接调 viewfinder 自己的静物拍照流程（绕过被面板隐藏/替换的按钮控件）
+    if (gViewfinder) {
+        NSArray<NSString *> *vcSels = @[ @"_captureStillImageWithCurrentSettings",
+                                         @"captureStillImageWithCurrentSettings" ];
+        for (NSString *name in vcSels) {
+            SEL s = NSSelectorFromString(name);
+            if (![gViewfinder respondsToSelector:s]) continue;
+            ((void (*)(id, SEL))objc_msgSend)(gViewfinder, s);
+            LFLog(@"capture: viewfinder %@", name);
+            return;
+        }
+        id ctrl = LFValueForKeySafe(gViewfinder, @"_captureController");
+        if (!ctrl) ctrl = LFValueForKeySafe(gViewfinder, @"captureController");
+        NSArray<NSString *> *ctrlSels = @[ @"captureStillImageWithCurrentSettings",
+                                           @"_captureStillImageWithCurrentSettings",
+                                           @"captureStillImage" ];
+        for (NSString *name in ctrlSels) {
+            SEL s = NSSelectorFromString(name);
+            if (!ctrl || ![ctrl respondsToSelector:s]) continue;
+            ((void (*)(id, SEL))objc_msgSend)(ctrl, s);
+            LFLog(@"capture: controller %@", name);
+            return;
+        }
+    }
     UIView *root = gViewfinder ? gViewfinder.view : nil;
     NSMutableArray<UIView *> *cands = [NSMutableArray array];
     if (root) LFWalkGatherShutters(root, cands);
@@ -984,6 +1423,8 @@ static void LFOpenPalette(void) {
     [pv setNeedsLayout];
     [pv layoutIfNeeded];
     [pv animateIn];
+    LFEnsurePreviewPipeline();
+    LFLayoutStylePreview();
     LFLog(@"palette opened root=%@", NSStringFromClass([root class]));
     LFStartWarmupIfNeeded();
 }
@@ -1251,6 +1692,7 @@ static void LFSetupEntryButton(void) {
 
 - (void)viewDidLayoutSubviews {
     %orig;
+    LFLayoutStylePreview();
     if (gEntryButton) {
         LFLayoutEntryButton();
         if (!gPaletteOpen && gEntryButton.superview == self.view) {
@@ -1261,39 +1703,28 @@ static void LFSetupEntryButton(void) {
 
 %end
 
-%hook C27StylePreviewView
+// 注意：不 hook C27StylePreviewView——要让引擎自己的预览层保持可见
 
-// iOS 17 上引擎的 Metal 实时预览会畸变，永远隐藏
-- (void)refreshVisibility {
-    self.hidden = YES;
-    self.alpha = 0.0;
-    self.userInteractionEnabled = NO;
-}
-
-- (void)didMoveToWindow {
-    %orig;
-    self.hidden = YES;
-    self.alpha = 0.0;
-    self.userInteractionEnabled = NO;
-}
-
-%end
 
 %hook C27CameraCoordinator
 
 - (void)attachToViewfinder:(id)viewfinder {
+    (void)viewfinder;
     %orig;
-    LFHideDannyPreview();
+    LFHideDannyChromeOnly();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LFLayoutStylePreview();
+    });
 }
 
-// 不再让引擎改写原生控件显隐（iOS 17 二级菜单错乱元凶之一）
+// 不再让引擎改写原生控件显隐（iOS 17 二级菜单错乱元凶之一），只处理它自己的 chrome 浮层
 - (void)applyLegacyChromeVisibility {
-    LFHideDannyPreview();
+    LFHideDannyChromeOnly();
 }
 
 - (void)bringNativeCoreControlsToFrontIfNeeded:(id)arg {
     (void)arg;
-    LFHideDannyPreview();
+    LFHideDannyChromeOnly();
 }
 
 %end
@@ -1302,14 +1733,14 @@ static void LFSetupEntryButton(void) {
 %hook CAMPersistenceController
 
 - (id)_writeJPEGToURL:(id)url withData:(id)data thumbnail:(id)thumbnail properties:(id)properties duringBurst:(BOOL)burst error:(id)error {
-    LFLog(@"persist JPEG: url=%@ bytes=%lu", [url lastPathComponent], (unsigned long)[(id)data length]);
+    LFLog(@"persist JPEG: url=%@ bytes=%lu", [url lastPathComponent], (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0));
     NSData *baked = LFMaybeRenderPhotoData(data);
     if (baked) data = baked;
     return %orig(url, data, thumbnail, properties, burst, error);
 }
 
 - (id)_writeDataToURL:(id)url withData:(id)data duringBurst:(BOOL)burst error:(id)error {
-    LFLog(@"persist DATA: url=%@ bytes=%lu", [url lastPathComponent], (unsigned long)[(id)data length]);
+    LFLog(@"persist DATA: url=%@ bytes=%lu", [url lastPathComponent], (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0));
     NSData *baked = LFMaybeRenderPhotoData(data);
     if (baked) data = baked;
     return %orig(url, data, burst, error);
