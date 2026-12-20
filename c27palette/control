@@ -4,6 +4,9 @@ Description: 独立打包的第三代摄影风格调色盘，不再依赖 danny 
  本包已内置调色盘所需的风格引擎与配方/渐变资源（只保留调色盘部分，去掉 Chrome 布局、
  液态玻璃、专业手动控制、直方图、EXIF、背景混音、偏好面板等其它模块），请先卸载
  原版 com.danny.camera27port 再安装本包。
+ 0.6.0：界面按 iOS 18 原生调色盘排版（顶部胶囊读数 + 重置、圆角九宫格取景窗、
+ 底色/风格名标签 + 分页圆点、点阵调色板、强度滑杆仅非标准风格显示、右上角黄色点阵
+ 退出按钮；去掉底部风格横条，左右滑取景窗切换风格）。
  0.5.0：修复上滑后调色板入口按钮跳到二级菜单（不再顶替原生摄影风格按钮，固定在顶部）；
  打开调色盘改为只隐藏按钮类小控件，不再整链隐藏视图，取景窗恢复显示原生画面；
  自绘快门转发重写（优先点原生 ShutterButton 控件，多路兜底）；调色风格在拍照后写入照片。
@@ -15,4 +18,4 @@ Depends: mobilesubstrate, firmware (>= 16.0)
 Conflicts: com.danny.camera27port
 Replaces: com.danny.camera27port
 Architecture: iphoneos-arm64
-Version: 0.5.0
+Version: 0.6.0

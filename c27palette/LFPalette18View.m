@@ -1,5 +1,5 @@
 // LFPalette18View.m —— iOS 18 风格摄影风格调色盘界面（全部自绘）
-// 依赖：UIKit / QuartzCore；渐变图从 danny 的 C27Resources 读取（失败时用内置渐变兜底）。
+// 依赖：UIKit / QuartzCore；渐变图从引擎的 C27Resources 读取（失败时用内置渐变兜底）。
 
 #import "LFPalette18View.h"
 #import <objc/runtime.h>
@@ -81,15 +81,112 @@ static UIColor *LFSampleAccent(UIImage *img) {
     return [UIColor colorWithRed:px[0] / 255.0 green:px[1] / 255.0 blue:px[2] / 255.0 alpha:1.0];
 }
 
+// iOS 18 读数格式：0 -> "00"，正数不带加号（"54"），负数带减号（"-48"）
 static NSString *LFNumberString(long v) {
     if (v == 0) return @"00";
-    if (v > 0) return [NSString stringWithFormat:@"+%ld", v];
-    return [NSString stringWithFormat:@"%ld", v];
+    if (v > 0) return [NSString stringWithFormat:@"%ld", v];
+    return [NSString stringWithFormat:@"-%ld", -v];
+}
+
+// 右上角黄色点阵小方框（iOS 18 摄影风格入口图标）
+static UIImage *LFPaletteDoneIcon(CGFloat size) {
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    fmt.scale = 0.0;
+    UIGraphicsImageRenderer *ren =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size) format:fmt];
+    return [ren imageWithActions:^(UIGraphicsImageRendererContext *rctx) {
+        CGContextRef c = rctx.CGContext;
+        UIColor *yel = [UIColor colorWithRed:1.0 green:0.80 blue:0.0 alpha:1.0];
+        CGRect rr = CGRectInset(CGRectMake(0, 0, size, size), 2.0, 2.0);
+        UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:rr cornerRadius:size * 0.25];
+        bp.lineWidth = 1.8;
+        [yel setStroke];
+        [bp stroke];
+
+        CGFloat inset = size * 0.27;
+        CGFloat span = size - inset * 2.0;
+        CGFloat d = MAX(1.7, size * 0.08);
+        [yel setFill];
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 3; col++) {
+                if (row == 1 && col == 1) continue;
+                CGFloat cx = inset + span * (CGFloat)col / 2.0;
+                CGFloat cy = inset + span * (CGFloat)row / 2.0;
+                CGContextFillEllipseInRect(c, CGRectMake(cx - d * 0.5, cy - d * 0.5, d, d));
+            }
+        }
+        CGFloat cd = d * 1.7;
+        CGContextFillEllipseInRect(c, CGRectMake(size * 0.5 - cd * 0.5,
+                                                 size * 0.5 - cd * 0.5, cd, cd));
+    }];
 }
 
 #pragma mark - 风格条目
 
 @implementation LFPalette18StyleItem
+@end
+
+#pragma mark - 分页圆点（风格页码指示，最多显示 6 个，围绕当前项滚动窗口）
+
+@interface LFPaletteDotsView : UIView
+@property (nonatomic, assign) NSInteger count;
+@property (nonatomic, assign) NSInteger index;
+@end
+
+@implementation LFPaletteDotsView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.userInteractionEnabled = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+
+- (void)setCount:(NSInteger)count {
+    if (_count == count) return;
+    _count = count;
+    [self setNeedsDisplay];
+}
+
+- (void)setIndex:(NSInteger)index {
+    if (_index == index) return;
+    _index = index;
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    NSInteger n = self.count;
+    if (n <= 0) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+
+    const NSInteger maxDots = 6;
+    NSInteger shown = n < maxDots ? n : maxDots;
+    NSInteger start = 0;
+    if (n > maxDots) {
+        start = self.index - (maxDots / 2 - 1);
+        if (start < 0) start = 0;
+        if (start > n - maxDots) start = n - maxDots;
+    }
+    CGFloat w = self.bounds.size.width;
+    CGFloat cy = self.bounds.size.height * 0.5;
+    CGFloat step = 12.0;
+    CGFloat x0 = (w - (CGFloat)(shown - 1) * step) * 0.5;
+    for (NSInteger i = 0; i < shown; i++) {
+        NSInteger realIdx = start + i;
+        BOOL active = (realIdx == self.index);
+        CGFloat r = active ? 3.3 : 2.0;
+        CGFloat cx = x0 + (CGFloat)i * step;
+        [[UIColor colorWithWhite:1.0 alpha:(active ? 0.96 : 0.46)] setFill];
+        CGContextFillEllipseInRect(ctx, CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0));
+    }
+}
+
 @end
 
 #pragma mark - 二维点阵调色板
@@ -111,17 +208,17 @@ static NSString *LFNumberString(long v) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        _inset = 13.0;
+        _inset = 14.0;
         self.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
-        self.layer.cornerRadius = 20.0;
+        self.layer.cornerRadius = 24.0;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.layer.masksToBounds = YES;
         self.multipleTouchEnabled = NO;
         self.opaque = YES;
 
-        _thumb = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 24, 24)];
+        _thumb = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 23, 23)];
         _thumb.backgroundColor = [UIColor whiteColor];
-        _thumb.layer.cornerRadius = 12.0;
+        _thumb.layer.cornerRadius = 11.5;
         _thumb.layer.shadowColor = [UIColor blackColor].CGColor;
         _thumb.layer.shadowOpacity = 0.30;
         _thumb.layer.shadowRadius = 5.0;
@@ -197,7 +294,7 @@ static NSString *LFNumberString(long v) {
         for (NSInteger c = 0; c < n; c++) {
             CGFloat x = _inset + spanX * (CGFloat)c / (CGFloat)(n - 1);
             CGFloat y = _inset + spanY * (CGFloat)r / (CGFloat)(n - 1);
-            CGContextFillEllipseInRect(ctx, CGRectMake(x - 1.65, y - 1.65, 3.3, 3.3));
+            CGContextFillEllipseInRect(ctx, CGRectMake(x - 1.55, y - 1.55, 3.1, 3.1));
         }
     }
 }
@@ -273,7 +370,7 @@ static NSString *LFNumberString(long v) {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
     CGRect b = self.bounds;
-    CGFloat trackH = 26.0;
+    CGFloat trackH = 24.0;
     CGRect track = CGRectMake(0, (b.size.height - trackH) * 0.5, b.size.width, trackH);
     UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:track
                                                       cornerRadius:trackH * 0.5];
@@ -297,7 +394,7 @@ static NSString *LFNumberString(long v) {
     CGColorSpaceRelease(cs);
     CGContextRestoreGState(ctx);
 
-    CGFloat knobR = 11.0;
+    CGFloat knobR = 10.0;
     CGFloat kx = CGRectGetMinX(track) + knobR + self.value * (track.size.width - knobR * 2.0);
     CGFloat ky = CGRectGetMidY(track);
     CGContextSaveGState(ctx);
@@ -310,7 +407,7 @@ static NSString *LFNumberString(long v) {
 
 - (void)applyPoint:(CGPoint)p commit:(BOOL)commit {
     CGRect b = self.bounds;
-    CGFloat knobR = 11.0;
+    CGFloat knobR = 10.0;
     CGFloat span = MAX(b.size.width - knobR * 2.0, 1.0);
     CGFloat v = (p.x - knobR) / span;
     [self setValue:v];
@@ -350,13 +447,14 @@ static NSString *LFNumberString(long v) {
 @property (nonatomic, assign) CGFloat intensity;
 
 @property (nonatomic, strong) CAShapeLayer *holeLayer;
+@property (nonatomic, strong) UIView *gridView;
 @property (nonatomic, strong) UIView *topPill;
 @property (nonatomic, strong) NSArray<UILabel *> *readoutLabels;
 @property (nonatomic, strong) UIButton *resetButton;
+@property (nonatomic, strong) UIButton *doneButton;
 @property (nonatomic, strong) UILabel *baseTag;
 @property (nonatomic, strong) UILabel *styleTag;
-@property (nonatomic, strong) UIScrollView *shelf;
-@property (nonatomic, strong) NSMutableArray<UIButton *> *chips;
+@property (nonatomic, strong) LFPaletteDotsView *dotsView;
 @property (nonatomic, strong) UIButton *backButton;
 @property (nonatomic, strong) LFPalettePadView *pad;
 @property (nonatomic, strong) LFPaletteSlider *slider;
@@ -383,7 +481,6 @@ static NSString *LFNumberString(long v) {
     if (!self) return nil;
 
     _styles = styles ?: @[];
-    _chips = [NSMutableArray array];
     self.backgroundColor = [UIColor clearColor];
     self.clipsToBounds = YES;
     self.multipleTouchEnabled = NO;
@@ -393,6 +490,20 @@ static NSString *LFNumberString(long v) {
     _holeLayer.fillColor = [UIColor blackColor].CGColor;
     _holeLayer.fillRule = kCAFillRuleEvenOdd;
     [self.layer addSublayer:_holeLayer];
+
+    // 取景窗九宫格细线（位于黑色遮罩之上、标签之下）
+    _gridView = [[UIView alloc] initWithFrame:CGRectZero];
+    _gridView.backgroundColor = [UIColor clearColor];
+    _gridView.userInteractionEnabled = NO;
+    _gridView.layer.cornerRadius = 24.0;
+    _gridView.layer.cornerCurve = kCACornerCurveContinuous;
+    _gridView.layer.masksToBounds = YES;
+    CAShapeLayer *gridLayer = [CAShapeLayer layer];
+    gridLayer.fillColor = [UIColor clearColor].CGColor;
+    gridLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
+    gridLayer.lineWidth = 0.5;
+    [_gridView.layer addSublayer:gridLayer];
+    [self addSubview:_gridView];
 
     // 顶部读数胶囊
     _topPill = [[UIView alloc] initWithFrame:CGRectZero];
@@ -435,24 +546,29 @@ static NSString *LFNumberString(long v) {
     [_resetButton addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
     [_topPill addSubview:_resetButton];
 
+    // 右上角黄色点阵小方框（点它退出调色盘）
+    _doneButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _doneButton.backgroundColor = [UIColor clearColor];
+    UIImage *doneImg = LFPaletteDoneIcon(28.0);
+    if (doneImg) [_doneButton setImage:doneImg forState:UIControlStateNormal];
+    _doneButton.accessibilityLabel = @"完成";
+    [_doneButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_doneButton];
+
     // 取景窗内标签
     _baseTag = [self makeTagLabelWithText:@"底色"];
     [self addSubview:_baseTag];
     _styleTag = [self makeTagLabelWithText:@"标准"];
     [self addSubview:_styleTag];
 
-    // 风格横条
-    _shelf = [[UIScrollView alloc] initWithFrame:CGRectZero];
-    _shelf.showsHorizontalScrollIndicator = NO;
-    _shelf.showsVerticalScrollIndicator = NO;
-    _shelf.alwaysBounceHorizontal = YES;
-    _shelf.backgroundColor = [UIColor clearColor];
-    [self addSubview:_shelf];
+    // 分页圆点
+    _dotsView = [[LFPaletteDotsView alloc] initWithFrame:CGRectZero];
+    [self addSubview:_dotsView];
 
     // 返回
     _backButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _backButton.backgroundColor = [UIColor colorWithWhite:0.17 alpha:0.95];
-    _backButton.layer.cornerRadius = 23.0;
+    _backButton.layer.cornerRadius = 24.0;
     _backButton.layer.borderWidth = 0.5;
     _backButton.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.10] CGColor];
     UIImage *backImg = [UIImage systemImageNamed:@"chevron.left"];
@@ -487,7 +603,7 @@ static NSString *LFNumberString(long v) {
     };
     [self addSubview:_pad];
 
-    // 强度滑杆
+    // 调色盘强度滑杆（仅非标准风格显示）
     _slider = [[LFPaletteSlider alloc] initWithFrame:CGRectZero];
     _slider.onChange = ^(CGFloat value, BOOL commit) {
         LFPalette18View *ss = weakSelf;
@@ -509,13 +625,13 @@ static NSString *LFNumberString(long v) {
     ring.backgroundColor = [UIColor clearColor];
     ring.layer.borderColor = [UIColor whiteColor].CGColor;
     ring.layer.borderWidth = 4.0;
-    ring.layer.cornerRadius = 35.0;
+    ring.layer.cornerRadius = 32.0;
     [_shutterButton addSubview:ring];
     UIView *inner = [[UIView alloc] initWithFrame:CGRectZero];
     inner.tag = 102;
     inner.userInteractionEnabled = NO;
     inner.backgroundColor = [UIColor whiteColor];
-    inner.layer.cornerRadius = 28.5;
+    inner.layer.cornerRadius = 26.0;
     [_shutterButton addSubview:inner];
     [self addSubview:_shutterButton];
 
@@ -544,7 +660,8 @@ static NSString *LFNumberString(long v) {
         item = fallback;
     }
 
-    [self rebuildShelf];
+    self.dotsView.count = (NSInteger)self.styles.count;
+    self.dotsView.index = self.index;
     [self.pad setTone:_tone color:_color];
     self.slider.value = _intensity;
     self.styleTag.text = item.displayName;
@@ -583,36 +700,6 @@ static NSString *LFNumberString(long v) {
     return l;
 }
 
-- (void)rebuildShelf {
-    for (UIView *v in [self.shelf.subviews copy]) {
-        [v removeFromSuperview];
-    }
-    [self.chips removeAllObjects];
-    for (NSInteger i = 0; i < (NSInteger)self.styles.count; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-        [b setTitle:self.styles[i].displayName forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        b.layer.cornerRadius = 16.0;
-        b.layer.cornerCurve = kCACornerCurveContinuous;
-        b.tag = i;
-        [b addTarget:self action:@selector(chipTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [self.shelf addSubview:b];
-        [self.chips addObject:b];
-    }
-    [self updateChipSelection];
-    [self setNeedsLayout];
-}
-
-- (void)updateChipSelection {
-    for (NSInteger i = 0; i < (NSInteger)self.chips.count; i++) {
-        UIButton *b = self.chips[i];
-        BOOL sel = (i == self.index);
-        b.backgroundColor = sel ? [UIColor whiteColor] : [UIColor colorWithWhite:1.0 alpha:0.14];
-        [b setTitleColor:(sel ? [UIColor blackColor] : [UIColor colorWithWhite:1.0 alpha:0.92])
-                forState:UIControlStateNormal];
-    }
-}
-
 - (void)reloadStyleVisuals {
     UIImage *grad = LFGradientForCast(self.castName);
     UIColor *accent = LFSampleAccent(grad) ?: LFAccentFallback(self.castName);
@@ -640,6 +727,8 @@ static NSString *LFNumberString(long v) {
         [self readoutWithTitle:@"调色盘" value:[NSString stringWithFormat:@"%ld", iv]];
 
     BOOL isStandard = [self.castName isEqualToString:@"Standard"];
+    // 强度滑杆仅非标准风格显示（iOS 18 标准风格没有强度调节）
+    self.slider.hidden = isStandard;
     BOOL showIntensity = !(isStandard && tv == 0 && cv == 0 && iv == 100);
     self.readoutLabels[2].hidden = !showIntensity;
     [self setNeedsLayout];
@@ -688,20 +777,11 @@ static NSString *LFNumberString(long v) {
     [self.pad setTone:self.tone color:self.color];
     self.slider.value = self.intensity;
     self.styleTag.text = it.displayName;
+    self.dotsView.index = self.index;
     [self reloadStyleVisuals];
-    [self updateChipSelection];
     [self updateReadouts];
     [self layoutIfNeeded];
-    if (idx < (NSInteger)self.chips.count) {
-        [self.shelf scrollRectToVisible:self.chips[idx].frame animated:NO];
-    }
     [self notifyCommit:commit];
-}
-
-- (void)chipTapped:(UIButton *)sender {
-    NSInteger idx = sender.tag;
-    if (idx == self.index) return;
-    [self selectStyleAtIndex:idx commit:YES];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t {
@@ -768,7 +848,7 @@ static NSString *LFNumberString(long v) {
     CGFloat safeBottom = self.safeAreaInsets.bottom;
     if (safeBottom < 8.0) safeBottom = 8.0;
 
-    // 顶部读数胶囊
+    // ---- 顶部读数胶囊 ----
     NSMutableArray<NSNumber *> *widths = [NSMutableArray array];
     CGFloat pillContentW = 14.0;
     for (NSInteger i = 0; i < 3; i++) {
@@ -782,7 +862,7 @@ static NSString *LFNumberString(long v) {
         if (w > 0.0) pillContentW += w + 8.0;
     }
     pillContentW += 26.0 + 8.0 + 6.0;
-    CGFloat pillW = MIN(pillContentW, W - 92.0);
+    CGFloat pillW = MIN(pillContentW, W - 124.0);
     CGFloat pillH = 38.0;
     CGFloat pillX = (W - pillW) * 0.5;
     CGFloat pillY = safeTop + 2.0;
@@ -802,61 +882,50 @@ static NSString *LFNumberString(long v) {
     CGFloat resetS = 26.0;
     self.resetButton.frame = CGRectMake(pillW - 8.0 - resetS, (pillH - resetS) * 0.5, resetS, resetS);
 
-    // 底部：风格横条
-    CGFloat shelfH = 34.0;
-    CGFloat shelfY = H - safeBottom - 6.0 - shelfH;
-    self.shelf.frame = CGRectMake(0.0, shelfY, W, shelfH);
-    CGFloat cx = 14.0;
-    for (NSInteger i = 0; i < (NSInteger)self.chips.count; i++) {
-        UIButton *c = self.chips[i];
-        NSString *title = [c titleForState:UIControlStateNormal] ?: @"";
-        CGSize ts = [title boundingRectWithSize:CGSizeMake(500.0, 40.0)
-                                        options:NSStringDrawingUsesLineFragmentOrigin
-                                     attributes:@{ NSFontAttributeName: c.titleLabel.font }
-                                        context:nil].size;
-        CGFloat chipW = ceil(ts.width) + 26.0;
-        c.frame = CGRectMake(cx, 1.0, chipW, 32.0);
-        cx += chipW + 8.0;
-    }
-    self.shelf.contentSize = CGSizeMake(cx + 6.0, shelfH);
+    // ---- 右上角黄色点阵按钮 ----
+    CGFloat doneHit = 44.0;
+    self.doneButton.frame = CGRectMake(W - 12.0 - doneHit,
+                                       pillY + (pillH - doneHit) * 0.5,
+                                       doneHit, doneHit);
 
-    // 调色板、滑杆、返回、快门
-    CGFloat P = MIN(152.0, W * 0.40);
+    // ---- 底部：调色板 / 滑杆 / 返回 / 快门 ----
+    BOOL showSlider = !self.slider.hidden;
+    CGFloat P = MIN(114.0, W * 0.30);
     CGFloat sliderH = 26.0;
-    CGFloat sliderGap = 8.0;
-    CGFloat paletteColH = P + sliderGap + sliderH;
-    CGFloat paletteBottom = shelfY - 8.0;
-    CGFloat paletteY = paletteBottom - paletteColH;
-    CGFloat paletteX = (W - P) * 0.5;
-    self.pad.frame = CGRectMake(paletteX, paletteY, P, P);
-    self.pad.layer.cornerRadius = 20.0;
+    CGFloat sliderGap = 12.0;
+    CGFloat bottomGap = safeBottom + 10.0;
+    CGFloat sliderY = H - bottomGap - sliderH;
+    CGFloat padBottom = showSlider ? (sliderY - sliderGap) : (H - bottomGap);
+    CGFloat padY = padBottom - P;
+    CGFloat padX = (W - P) * 0.5;
+    self.pad.frame = CGRectMake(padX, padY, P, P);
+    self.pad.layer.cornerRadius = 24.0;
 
-    CGFloat sliderW = MIN(W - 40.0, P + 24.0);
-    self.slider.frame = CGRectMake((W - sliderW) * 0.5, paletteY + P + sliderGap, sliderW, sliderH);
+    CGFloat sliderW = MIN(W - 110.0, P + 42.0);
+    self.slider.frame = CGRectMake((W - sliderW) * 0.5, sliderY, sliderW, sliderH);
 
-    CGFloat backS = 46.0;
-    CGFloat shutterS = 70.0;
-    CGFloat sideMargin = MIN(22.0, paletteX * 0.5);
-    self.backButton.frame = CGRectMake(paletteX - sideMargin - backS,
-                                       paletteY + (P - backS) * 0.5, backS, backS);
+    CGFloat backS = 48.0;
+    CGFloat shutterS = 64.0;
+    CGFloat cy = padY + P * 0.5;
+    CGFloat edge = 24.0;
+    self.backButton.frame = CGRectMake(edge, cy - backS * 0.5, backS, backS);
     self.backButton.layer.cornerRadius = backS * 0.5;
 
-    self.shutterButton.frame = CGRectMake(paletteX + P + sideMargin,
-                                          paletteY + (P - shutterS) * 0.5,
+    self.shutterButton.frame = CGRectMake(W - edge - shutterS, cy - shutterS * 0.5,
                                           shutterS, shutterS);
     UIView *ring = [self.shutterButton viewWithTag:101];
     UIView *inner = [self.shutterButton viewWithTag:102];
     ring.frame = self.shutterButton.bounds;
     ring.layer.cornerRadius = shutterS * 0.5;
-    CGFloat innerS = shutterS - 13.0;
+    CGFloat innerS = shutterS - 12.0;
     inner.frame = CGRectMake((shutterS - innerS) * 0.5, (shutterS - innerS) * 0.5, innerS, innerS);
     inner.layer.cornerRadius = innerS * 0.5;
 
-    // 取景窗（3:4，等比适配）
-    CGFloat vpTop = pillY + pillH + 8.0;
-    CGFloat vpBottom = shelfY - 8.0;
+    // ---- 取景窗（3:4，等比适配） ----
+    CGFloat vpTop = pillY + pillH + 10.0;
+    CGFloat vpBottom = padY - 18.0;
     CGFloat availH = vpBottom - vpTop;
-    CGFloat availW = W - 24.0;
+    CGFloat availW = W - 32.0;
     CGFloat vpH = availH;
     CGFloat vpW = vpH * 0.75;
     if (vpW > availW) {
@@ -875,23 +944,56 @@ static NSString *LFNumberString(long v) {
     // 黑色遮罩 + 取景窗镂空
     UIBezierPath *full = [UIBezierPath bezierPathWithRect:b];
     if (!CGRectIsEmpty(vp)) {
-        UIBezierPath *window = [UIBezierPath bezierPathWithRoundedRect:vp cornerRadius:22.0];
+        UIBezierPath *window = [UIBezierPath bezierPathWithRoundedRect:vp cornerRadius:24.0];
         [full appendPath:window];
     }
     full.usesEvenOddFillRule = YES;
     self.holeLayer.frame = b;
     self.holeLayer.path = full.CGPath;
 
-    // 标签
+    // 九宫格
+    self.gridView.frame = vp;
+    self.gridView.hidden = CGRectIsEmpty(vp);
+    CAShapeLayer *gl = (CAShapeLayer *)[self.gridView.layer.sublayers firstObject];
+    if (gl && [gl isKindOfClass:[CAShapeLayer class]] && !CGRectIsEmpty(vp)) {
+        CGFloat gw = vp.size.width;
+        CGFloat gh = vp.size.height;
+        UIBezierPath *gp = [UIBezierPath bezierPath];
+        [gp moveToPoint:CGPointMake(gw / 3.0, 0.0)];
+        [gp addLineToPoint:CGPointMake(gw / 3.0, gh)];
+        [gp moveToPoint:CGPointMake(gw * 2.0 / 3.0, 0.0)];
+        [gp addLineToPoint:CGPointMake(gw * 2.0 / 3.0, gh)];
+        [gp moveToPoint:CGPointMake(0.0, gh / 3.0)];
+        [gp addLineToPoint:CGPointMake(gw, gh / 3.0)];
+        [gp moveToPoint:CGPointMake(0.0, gh * 2.0 / 3.0)];
+        [gp addLineToPoint:CGPointMake(gw, gh * 2.0 / 3.0)];
+        gl.frame = self.gridView.bounds;
+        gl.path = gp.CGPath;
+    }
+
+    if (CGRectIsEmpty(vp)) {
+        self.baseTag.frame = CGRectZero;
+        self.styleTag.frame = CGRectZero;
+        self.dotsView.frame = CGRectZero;
+        return;
+    }
+
+    // 取景窗内标签：顶部「底色」、底部风格名 + 分页圆点
     CGSize baseSz = [self.baseTag sizeThatFits:CGSizeMake(240.0, 26.0)];
     CGFloat baseW = ceil(baseSz.width) + 24.0;
     self.baseTag.frame = CGRectMake(vp.origin.x + (vp.size.width - baseW) * 0.5,
-                                    vp.origin.y + 10.0, baseW, 26.0);
+                                    vp.origin.y + 12.0, baseW, 26.0);
+
+    CGFloat dotsH = 10.0;
+    CGFloat dotsW = 120.0;
+    CGFloat dotsY = vp.origin.y + vp.size.height - 12.0 - dotsH;
+    self.dotsView.frame = CGRectMake(vp.origin.x + (vp.size.width - dotsW) * 0.5,
+                                     dotsY, dotsW, dotsH);
 
     CGSize styleSz = [self.styleTag sizeThatFits:CGSizeMake(260.0, 26.0)];
     CGFloat styleW = ceil(styleSz.width) + 24.0;
     self.styleTag.frame = CGRectMake(vp.origin.x + (vp.size.width - styleW) * 0.5,
-                                     paletteY - 34.0, styleW, 26.0);
+                                     dotsY - 6.0 - 26.0, styleW, 26.0);
 }
 
 @end
