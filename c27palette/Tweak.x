@@ -113,6 +113,43 @@ static void LFLoadEngineIfNeeded(void) {
     }
 }
 
+// ---- 引擎类方法直接覆盖（引擎是后 dlopen 的，Logos %hook 可能因类尚未加载而失效）----
+
+static void LFHideDannyPreview(void);
+
+static void LFCoordApplyLegacyChrome(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    LFHideDannyPreview();
+}
+static void LFCoordBringNative(id self, SEL _cmd, id arg) {
+    (void)self; (void)_cmd; (void)arg;
+    LFHideDannyPreview();
+}
+static void LFPreviewRefresh(id self, SEL _cmd) {
+    (void)_cmd;
+    UIView *v = (UIView *)self;
+    v.hidden = YES;
+    v.alpha = 0.0;
+    v.userInteractionEnabled = NO;
+}
+
+static void LFInstallEngineOverrides(void) {
+    Class coord = objc_getClass("C27CameraCoordinator");
+    if (coord) {
+        Method m1 = class_getInstanceMethod(coord, sel_registerName("applyLegacyChromeVisibility"));
+        if (m1) method_setImplementation(m1, (IMP)LFCoordApplyLegacyChrome);
+        Method m2 = class_getInstanceMethod(coord, sel_registerName("bringNativeCoreControlsToFrontIfNeeded:"));
+        if (m2) method_setImplementation(m2, (IMP)LFCoordBringNative);
+        LFLog(@"coordinator overrides installed");
+    }
+    Class spvCls = objc_getClass("C27StylePreviewView");
+    if (spvCls) {
+        Method mr = class_getInstanceMethod(spvCls, sel_registerName("refreshVisibility"));
+        if (mr) method_setImplementation(mr, (IMP)LFPreviewRefresh);
+        LFLog(@"preview refresh override installed");
+    }
+}
+
 // 屏蔽引擎的实时预览层（iOS 17 上画面畸变/色块拉伸）
 static void LFHideDannyPreview(void) {
     id coord = LFCoordinator();
@@ -218,9 +255,20 @@ static void LFEnsurePreviewHiddenNow(void) {
 
 static void LFEnsurePaletteChrome(void) {
     LFLoadEngineIfNeeded();
+    LFInstallEngineOverrides();
     LFInstallConfigPatches();
     LFEnsureAttached();
     LFEnsurePreviewHiddenNow();
+}
+
+static void LFSchedulePreviewGuard(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LFEnsurePreviewHiddenNow();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            LFSchedulePreviewGuard();
+        });
+    });
 }
 
 #pragma mark - 风格列表（从引擎的 C27StyleRecipeStore 读取）
@@ -686,7 +734,9 @@ static void LFSetupEntryButton(void) {
 %end
 
 %ctor {
-    // 1) 加载自带的精简引擎  2) 立刻覆盖开关，避免它在 attach 前读到默认值
+    // 1) 加载自带的精简引擎  2) 覆盖引擎里会捣乱的方法  3) 立刻覆盖开关
     LFLoadEngineIfNeeded();
+    LFInstallEngineOverrides();
     LFInstallConfigPatches();
+    LFSchedulePreviewGuard();
 }
