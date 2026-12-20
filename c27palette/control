@@ -3,13 +3,14 @@ Name: Camera27 调色盘（精简）
 Description: 只保留 Camera 27.3 移植版的第三代摄影风格与调色盘，其余模块关闭
  需要先安装 danny 的 Camera 27.3 移植版（com.danny.camera27port）提供风格引擎与配方资源。
  本插件不改动 danny 的 dylib，只在运行时接管开关：关闭 iOS 27.3 新 Chrome 界面、液态玻璃、
- 专业手动控制、直方图、EXIF 自定义、背景音频混音；保留第三代摄影风格渲染、实时预览、
- 拍后无损写入相册与照片 App 无损重调。
- 原生相机界面保留，右侧多一个「调色」悬浮按钮，点开就是原来的调色盘面板（风格列表 +
- 二维调色盘 + 风格强度 + 质感页），关闭面板后风格继续生效。
+ 专业手动控制、直方图、EXIF 自定义、背景音频混音；保留第三代摄影风格渲染与拍后无损写入相册。
+ 0.2.0：自绘 iOS 18 风格调色盘界面（顶部色调/颜色/调色盘读数 + 重置、圆角取景窗、
+ 风格横条、点阵调色板、强度滑杆、返回与快门），适配 iOS 17；
+ 隐藏 danny 的实时预览层以修复打开后画面畸变；打开时隐藏原生控件、关闭恢复；
+ 入口优先挂进原生相机上滑二级菜单的滤镜按钮旁。
 Maintainer: 忘記也可以.
 Author: 忘記也可以.
 Section: Tweaks
 Depends: mobilesubstrate, firmware (>= 16.0), com.danny.camera27port (>= 0.1.0)
 Architecture: iphoneos-arm64
-Version: 0.1.0
+Version: 0.2.0
