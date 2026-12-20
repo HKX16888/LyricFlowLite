@@ -105,11 +105,11 @@ static void LFLoadEngineIfNeeded(void) {
     for (int i = 0; paths[i]; i++) {
         void *h = dlopen(paths[i], RTLD_NOW | RTLD_GLOBAL);
         if (h) {
-            LFLog("engine loaded: %s", paths[i]);
+            LFLog(@"engine loaded: %s", paths[i]);
             return;
         }
         const char *err = dlerror();
-        LFLog("engine dlopen failed: %s (%s)", paths[i], err ? err : "?");
+        LFLog(@"engine dlopen failed: %s (%s)", paths[i], err ? err : "?");
     }
 }
 
@@ -193,7 +193,7 @@ static void LFInstallConfigPatches(void) {
     LFForceBoolGetter(cfg, "enableDebugHUD", NO);
     LFForceBoolGetter(cfg, "customExifEnabled", NO);
 
-    LFLog("C27Config patches installed");
+    LFLog(@"C27Config patches installed");
 }
 
 static void LFEnsureAttached(void) {
@@ -302,7 +302,7 @@ static NSArray<LFPalette18StyleItem *> *LFBuildStyles(void) {
             [out addObject:it];
         }
     }
-    LFLog("styles built: %lu", (unsigned long)out.count);
+    LFLog(@"styles built: %lu", (unsigned long)out.count);
     return out;
 }
 
@@ -342,7 +342,7 @@ static UIView *LFFindPreview(UIView *root) {
         }
     }
     if (best) {
-        LFLog("preview candidate: %s area=%.0f subviews=%lu",
+        LFLog(@"preview candidate: %s area=%.0f subviews=%lu",
               NSStringFromClass([best class]).UTF8String, bestArea, (unsigned long)best.subviews.count);
     }
     return best;
@@ -367,7 +367,7 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
             }
         }
         if (!valid) {
-            LFLog("preview chain invalid, skip hiding native chrome");
+            LFLog(@"preview chain invalid, skip hiding native chrome");
             LFHideDannyPreview();
             return;
         }
@@ -383,7 +383,7 @@ static void LFSetPaletteChromeHidden(BOOL hide) {
             }
         }
         LFHideDannyPreview();
-        LFLog("hidden %lu native views", (unsigned long)gHiddenRecords.count);
+        LFLog(@"hidden %lu native views", (unsigned long)gHiddenRecords.count);
     } else {
         for (NSArray *rec in gHiddenRecords) {
             UIView *v = rec[0];
@@ -495,7 +495,7 @@ static void LFOpenPalette(void) {
     LFSetPaletteChromeHidden(YES);
     [root bringSubviewToFront:pv];
     [pv setNeedsLayout];
-    LFLog("palette opened root=%@", NSStringFromClass([root class]));
+    LFLog(@"palette opened root=%@", NSStringFromClass([root class]));
 }
 
 static void LFDismissPalette(void) {
@@ -512,7 +512,7 @@ static void LFDismissPalette(void) {
     if (gEntryButton && gEntryButton.superview) {
         [gEntryButton.superview bringSubviewToFront:gEntryButton];
     }
-    LFLog("palette dismissed");
+    LFLog(@"palette dismissed");
 }
 
 #pragma mark - 委托
@@ -629,7 +629,7 @@ static void LFSetupEntryButton(void) {
     }
     LFEnsurePaletteChrome();
     LFSetupEntryButton();
-    LFLog("viewDidLoad hooked");
+    LFLog(@"viewDidLoad hooked");
 }
 
 - (void)viewDidAppear:(BOOL)animated {
