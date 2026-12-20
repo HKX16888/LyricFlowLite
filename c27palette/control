@@ -1,0 +1,15 @@
+Package: com.hkx.c27palette
+Name: Camera27 调色盘（精简）
+Description: 只保留 Camera 27.3 移植版的第三代摄影风格与调色盘，其余模块关闭
+ 需要先安装 danny 的 Camera 27.3 移植版（com.danny.camera27port）提供风格引擎与配方资源。
+ 本插件不改动 danny 的 dylib，只在运行时接管开关：关闭 iOS 27.3 新 Chrome 界面、液态玻璃、
+ 专业手动控制、直方图、EXIF 自定义、背景音频混音；保留第三代摄影风格渲染、实时预览、
+ 拍后无损写入相册与照片 App 无损重调。
+ 原生相机界面保留，右侧多一个「调色」悬浮按钮，点开就是原来的调色盘面板（风格列表 +
+ 二维调色盘 + 风格强度 + 质感页），关闭面板后风格继续生效。
+Maintainer: 忘記也可以.
+Author: 忘記也可以.
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 16.0), com.danny.camera27port (>= 0.1.0)
+Architecture: iphoneos-arm64
+Version: 0.1.0
