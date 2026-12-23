@@ -8,13 +8,26 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos
-        uses: Randomblock1/theos-action@v1
+      - name: Setup Theos (Linux iOS toolchain v19)
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip unzip git xz-utils
+          sudo apt-get install -y libxml2 libtinfo6 || true
+          sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
+          export THEOS="$RUNNER_TEMP/theos"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          curl -sL https://github.com/L1ghtmann/llvm-project/releases/download/v19.0.0-L2/iOSToolchain-x86_64.tar.xz | tar -xJf - -C "$THEOS/toolchain/"
+          mkdir -p "$THEOS/sdks"
+          curl -sL -o /tmp/sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "--- toolchain ---"; ls "$THEOS/toolchain" "$THEOS/toolchain/linux/iphone/bin" | head -40
 
       - name: Control sanity check
         run: |
@@ -32,10 +45,43 @@ jobs:
 
       - name: Build package
         run: |
+          set -e
           cd musicpitch
           chmod +x postinst 2>/dev/null || true
           make clean
           make package FINALPACKAGE=1 messages=yes
+
+      - name: Verify arm64e ABI flags
+        run: |
+          cd musicpitch
+          python3 - <<'PY'
+          import glob, struct, lzma, tarfile, io, gzip
+          deb = glob.glob('packages/*.deb')[0]
+          d = open(deb, 'rb').read()
+          off = 8
+          members = {}
+          while off < len(d):
+              hdr = d[off:off+60]
+              nm = hdr[:16].decode().strip()
+              sz = int(hdr[48:58].decode().strip())
+              members[nm] = d[off+60:off+60+sz]
+              off += 60 + sz + (sz & 1)
+          raw = None
+          for n, v in members.items():
+              if n.startswith('data.tar'):
+                  raw = gzip.decompress(v) if n.endswith('gz') else lzma.decompress(v)
+          t = tarfile.open(fileobj=io.BytesIO(raw))
+          for m in t.getmembers():
+              if m.name.endswith('.dylib'):
+                  b = t.extractfile(m).read()
+                  magic = struct.unpack('>I', b[:4])[0]
+                  subs = []
+                  if magic == 0xcafebabe:
+                      for i in range(struct.unpack('>I', b[4:8])[0]):
+                          cpu, sub, o, sz, al = struct.unpack('>IIIII', b[8+i*20:8+i*20+20])
+                          subs.append(hex(sub))
+                  print(m.name, subs)
+          PY
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
