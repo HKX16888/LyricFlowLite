@@ -1,6 +1,6 @@
 Package: com.hkx.musicpitch
 Name: MusicPitch 音乐音调（Apple Music 升调/降调）
-Version: 0.4.0
+Version: 0.4.1
 Architecture: iphoneos-arm64
 Description: 在 Apple Music App 内实现「升调 / 降调」（-12 ~ +12 半音，变调不变速）。
  0.4.0：修复 0.3.0 安装后整机卡死黑屏（音频守护进程被注入含 UIKit 的 dylib，导致
