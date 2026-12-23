@@ -14,17 +14,46 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Theos (Linux iOS toolchain v19)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
-          sudo apt-get update
-          sudo apt-get install -y build-essential fakeroot rsync curl perl zip unzip git xz-utils
-          sudo apt-get install -y libxml2 libtinfo6 || true
+          set -euo pipefail
+          sudo apt-get update || true
+          sudo apt-get install -y fakeroot rsync curl perl zip unzip xz-utils libtinfo6 build-essential git || true
+          sudo apt-get install -y libxml2-dev || sudo apt-get install -y libxml2 || true
           sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
           export THEOS="$RUNNER_TEMP/theos"
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          curl -sL https://github.com/L1ghtmann/llvm-project/releases/download/v19.0.0-L2/iOSToolchain-x86_64.tar.xz | tar -xJf - -C "$THEOS/toolchain/"
-          mkdir -p "$THEOS/sdks"
-          curl -sL -o /tmp/sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+          export THEOS
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          URL="https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz"
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            rm -f /tmp/tc.tar.xz
+            echo "== toolchain download attempt $attempt =="
+            curl -fL --retry 3 --retry-delay 4 --connect-timeout 30 -o /tmp/tc.tar.xz "$URL" || true
+            ls -la /tmp/tc.tar.xz 2>/dev/null || true
+            if [ -s /tmp/tc.tar.xz ] && xz -t /tmp/tc.tar.xz 2>/dev/null; then ok=1; break; fi
+            echo "bad download head:"; head -c 300 /tmp/tc.tar.xz 2>/dev/null | tr -cd '[:print:]\n' | head -3 || true
+            if [ "$attempt" = "3" ]; then
+              echo "trying gh release download fallback"
+              (cd /tmp && gh release download main-update_3-eabca92 -R L1ghtmann/llvm-project -p iOSToolchain-x86_64.tar.xz -O /tmp/tc_gh.tar.xz --clobber) || true
+              if [ -s /tmp/tc_gh.tar.xz ] && xz -t /tmp/tc_gh.tar.xz 2>/dev/null; then mv /tmp/tc_gh.tar.xz /tmp/tc.tar.xz; ok=1; break; fi
+            fi
+            sleep 4
+          done
+          if [ "$ok" != "1" ]; then echo "::error::toolchain download failed"; exit 1; fi
+          tar -xJf /tmp/tc.tar.xz -C "$THEOS/toolchain/"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+          "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -3
+          ok=0
+          for attempt in 1 2 3 4; do
+            rm -f /tmp/sdk.tar.xz
+            curl -fL --retry 3 --retry-delay 4 -o /tmp/sdk.tar.xz https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz || true
+            if [ -s /tmp/sdk.tar.xz ] && xz -t /tmp/sdk.tar.xz 2>/dev/null; then ok=1; break; fi
+            sleep 4
+          done
+          if [ "$ok" != "1" ]; then echo "::error::sdk download failed"; exit 1; fi
           tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           echo "--- toolchain ---"; ls "$THEOS/toolchain" "$THEOS/toolchain/linux/iphone/bin" | head -40
@@ -51,11 +80,11 @@ jobs:
           make clean
           make package FINALPACKAGE=1 messages=yes
 
-      - name: Verify arm64e ABI flags
+      - name: Verify arm64e ptrauth ABI
         run: |
           cd musicpitch
           python3 - <<'PY'
-          import glob, struct, lzma, tarfile, io, gzip
+          import glob, struct, lzma, tarfile, io, gzip, sys
           deb = glob.glob('packages/*.deb')[0]
           d = open(deb, 'rb').read()
           off = 8
@@ -71,16 +100,28 @@ jobs:
               if n.startswith('data.tar'):
                   raw = gzip.decompress(v) if n.endswith('gz') else lzma.decompress(v)
           t = tarfile.open(fileobj=io.BytesIO(raw))
+          bad = False
           for m in t.getmembers():
-              if m.name.endswith('.dylib'):
-                  b = t.extractfile(m).read()
-                  magic = struct.unpack('>I', b[:4])[0]
-                  subs = []
-                  if magic == 0xcafebabe:
-                      for i in range(struct.unpack('>I', b[4:8])[0]):
-                          cpu, sub, o, sz, al = struct.unpack('>IIIII', b[8+i*20:8+i*20+20])
-                          subs.append(hex(sub))
-                  print(m.name, subs)
+              if not m.name.endswith('.dylib'):
+                  continue
+              b = t.extractfile(m).read()
+              magic = struct.unpack('>I', b[:4])[0]
+              slices = []
+              if magic == 0xcafebabe:
+                  for i in range(struct.unpack('>I', b[4:8])[0]):
+                      cpu, sub, o, sz, al = struct.unpack('>iiIII', b[8+i*20:8+i*20+20])
+                      slices.append((cpu & 0xffffffff, sub & 0xffffffff))
+              elif magic in (0xfeedfacf, 0xcffaedfe):
+                  slices.append((struct.unpack('<I', b[4:8])[0], struct.unpack('<I', b[8:12])[0]))
+              print(m.name, [(hex(c), hex(s)) for c, s in slices])
+              has_arm64 = any(c == 0x0100000c and s == 0 for c, s in slices)
+              arm64e = [(c, s) for c, s in slices if c == 0x0100000c and s != 0]
+              if not has_arm64 or not arm64e:
+                  print('::error::missing arm64 slice or arm64e slice'); bad = True
+              for c, s in arm64e:
+                  if not (s & 0x80000000):
+                      print('::error::arm64e slice lacks ptrauth ABI bit (subtype %#x); would crash readClass on iOS 17' % s); bad = True
+          sys.exit(1 if bad else 0)
           PY
 
       - name: Upload deb
