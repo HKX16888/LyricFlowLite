@@ -1,8 +1,11 @@
-# MusicPitch 0.3.0 —— Apple Music 内「升调 / 降调」（变调不变速）
-# 音频：只在系统音频服务进程 audiomxd（iOS 17+）/ mediaserverd（iOS 15/16）里
-#       hook AudioUnitRender，对最外层输出总线做纯 C 实时 WSOLA 变调；
-#       Music 进程不安装任何音频 hook，只挂悬浮按钮和调音面板。
-# UIKit/QuartzCore 用 weak_framework 弱链接：音频守护进程不加载 UIKit，只有 Music 用 UI。
+# MusicPitch 0.4.0 —— Apple Music 内「升调 / 降调」（变调不变速）
+#
+# 拆成两个独立 dylib，彻底隔离 UI 与音频：
+#   MusicPitchUI.dylib     只注入 Music（Bundles com.apple.Music），链接 UIKit/QuartzCore，
+#                          只显示悬浮按钮和调音面板，不含任何音频代码。
+#   MusicPitchDaemon.dylib 只注入 audiomxd / mediaserverd，纯 C，只链接 AudioToolbox，
+#                          不链接 Foundation / UIKit / ObjC，避免 UIKit 进入系统音频服务
+#                          导致卡死黑屏（0.3.0 的问题）。启动时不安装任何 hook，音调非 0 才装。
 
 ARCHS = arm64 arm64e
 
@@ -11,12 +14,15 @@ THEOS_PACKAGE_SCHEME = rootless
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = MusicPitch
+TWEAK_NAME = MusicPitchUI MusicPitchDaemon
 
-MusicPitch_FILES = Tweak.x
-MusicPitch_FRAMEWORKS = Foundation AudioToolbox
-MusicPitch_LDFLAGS = -weak_framework UIKit -weak_framework QuartzCore
-MusicPitch_CFLAGS = -fobjc-arc -fblocks -Wno-unguarded-availability -Wno-deprecated-declarations
+MusicPitchUI_FILES = UI.x
+MusicPitchUI_FRAMEWORKS = Foundation UIKit QuartzCore
+MusicPitchUI_CFLAGS = -fobjc-arc -fblocks -Wno-unguarded-availability -Wno-deprecated-declarations
+
+MusicPitchDaemon_FILES = Daemon.c
+MusicPitchDaemon_FRAMEWORKS = AudioToolbox
+MusicPitchDaemon_CFLAGS = -fblocks -Wno-deprecated-declarations
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 

@@ -1,11 +1,21 @@
 #!/bin/sh
-# 清理 0.2.0 独立播放器 App（本版回到 Music App 内实现）
-rm -rf "/var/jb/Applications/MusicPitch.app"
+# MusicPitch 0.4.0 安装脚本
+PATH="/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:$PATH"
+
+# 清理 0.2.0 的独立 App
+rm -rf "/var/jb/Applications/MusicPitch.app" 2>/dev/null
 if [ -x /var/jb/usr/bin/uicache ]; then
   /var/jb/usr/bin/uicache -a >/dev/null 2>&1 || true
 fi
-rm -f /var/mobile/Library/Caches/MusicPitch.log /tmp/MusicPitch.log
-# 让新 dylib 在音频守护进程与 Music 中重新加载
+
+# 清理 0.3.0 的单 dylib（含 UI 的旧版，会伤到音频守护进程），本版已拆成
+# MusicPitchUI.dylib（仅 Music）+ MusicPitchDaemon.dylib（仅音频守护进程）
+rm -f "/var/jb/Library/MobileSubstrate/DynamicLibraries/MusicPitch.dylib" \
+      "/var/jb/Library/MobileSubstrate/DynamicLibraries/MusicPitch.plist" 2>/dev/null
+
+rm -f /var/mobile/Library/Caches/MusicPitch.log /tmp/MusicPitch.log 2>/dev/null
+
+# 重启相关进程让新 dylib 生效（音频守护进程重启约 1 秒无声，与 Timbre 相同做法）
 killall -9 Music >/dev/null 2>&1 || true
 killall -9 audiomxd >/dev/null 2>&1 || true
 killall -9 mediaserverd >/dev/null 2>&1 || true

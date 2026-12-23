@@ -1,47 +1,25 @@
-// MusicPitch 0.3.0 —— 回到 Apple Music App 内实现「升调 / 降调」
+// MusicPitchUI 0.4.0 —— 只注入 Apple Music 进程的界面（不含任何音频代码）
 //
-// 0.3.0 相对 0.1.x 的关键变化（针对 iOS 17 音乐闪退 + 没有效果）：
-//   1. iOS 17 起系统音频渲染从 mediaserverd 拆到了 audiomxd。本插件现在只在
-//      真正的音频服务进程 audiomxd / mediaserverd 里挂钩 AudioUnitRender，
-//      Music App 进程里不安装任何音频 hook，只负责显示界面 —— 不再动 Music
-//      自己的 AudioUnit 调用，避免音乐闪退。
-//   2. 渲染线程严格实时安全：纯 C 的 WSOLA 变调（读采样 + 线性插值 + 重叠相加），
-//      没有 ObjC、没有 malloc、没有阻塞锁、没有文件日志、没有嵌套 AudioUnitRender；
-//      只处理最外层 AudioUnitRender（depth==0）的输出总线 0，输入/麦克风总线不碰。
-//   3. 先通过 AudioUnitGetProperty(StreamFormat) 确认输出确实是 float32 PCM
-//      (1~2 声道) 才处理，其它格式原样旁路。
-//   4. 0 半音完全旁路；变调只改音高不改速度（-12 ~ +12 半音，一个八度）。
-//   5. 界面重做：Music 内悬浮毛玻璃圆形音符按钮（可拖动、位置记忆），点开
-//      圆角毛玻璃面板：大号读数、整数半音滑杆、−1/还原/+1 按钮、触感反馈，
-//      配色跟随 Apple Music 红色。空白处触摸穿透，不影响 Music 操作。
+// 与音频处理彻底分离：本 dylib 链接 UIKit/QuartzCore，只允许加载进 Music；
+// 音频变调在另一个纯 C 的 MusicPitchDaemon.dylib 里，只加载进 audiomxd /
+// mediaserverd，不链接 UIKit/Foundation，避免把 UIKit 带进系统音频守护进程
+// 导致音频服务卡死、整机黑屏（0.3.0 的故障原因）。
 //
-// 日志：Music 沙盒 Library/Caches/MusicPitch.log；
-//       音频守护进程尽量写 /var/mobile/Library/Caches/MusicPitch.log（失败则 /tmp）。
+// UI：悬浮毛玻璃音符按钮（可拖动、位置记忆、非 0 时显示半音角标）+ 圆角面板
+//     （大号读数、-12..+12 半音滑杆、−1/还原/+1 按钮、触感反馈）。
+// 写入 notifyd 的 com.hkx.musicpitch.pitch.v4，由守护进程读取并实时变调。
 
 #import <Foundation/Foundation.h>
-#import <AudioToolbox/AudioToolbox.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <notify.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <pthread.h>
-#import <substrate.h>
 #import <math.h>
-#import <string.h>
-#import <stdlib.h>
-#import <stdint.h>
 
-static NSString *const kMPNotifyName = @"com.hkx.musicpitch.semitones";
+static NSString *const kMPNotifyName = @"com.hkx.musicpitch.pitch.v4";
 static const int kMPMinSemitones = -12;
 static const int kMPMaxSemitones = 12;
-
-static BOOL gMPIsDaemon = NO;
-static BOOL gMPIsMusic = NO;
-
-// 目标半音（音分，1 半音 = 100 音分）。UI 写 notifyd，daemon 的 notify 回调写这里；
-// 渲染线程用 acquire load 读取。
-static int gMPDesiredCents = 0;
 
 static int MPClampSemitones(int s) {
     if (s < kMPMinSemitones) s = kMPMinSemitones;
@@ -49,7 +27,7 @@ static int MPClampSemitones(int s) {
     return s;
 }
 
-// ---------------- logging ----------------
+// ---------------- logging (仅 Music 沙盒内) ----------------
 static void MPLog(NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -60,22 +38,9 @@ static void MPLog(NSString *fmt, ...) {
     static NSString *logPath = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        if (gMPIsDaemon) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSArray<NSString *> *cands = @[ @"/var/mobile/Library/Caches/MusicPitch.log",
-                                            @"/tmp/MusicPitch.log" ];
-            for (NSString *p in cands) {
-                if ([fm createFileAtPath:p contents:nil attributes:nil] ||
-                    [fm fileExistsAtPath:p]) {
-                    logPath = p;
-                    break;
-                }
-            }
-        } else {
-            NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-            NSString *dir = dirs.firstObject ?: NSTemporaryDirectory();
-            logPath = [dir stringByAppendingPathComponent:@"MusicPitch.log"];
-        }
+        NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        NSString *dir = dirs.firstObject ?: NSTemporaryDirectory();
+        logPath = [dir stringByAppendingPathComponent:@"MusicPitch.log"];
     });
     if (!logPath) return;
     @try {
@@ -94,460 +59,6 @@ static void MPLog(NSString *fmt, ...) {
         (void)e;
     }
 }
-
-// ============================================================================
-//                        Real-time WSOLA pitch shifter
-//     纯 C、渲染线程安全：没有 ObjC / 分配 / 日志 / 阻塞锁 / 嵌套 AU 调用
-// ============================================================================
-//
-// 做法：把输入流按「先重采样升/降调、再做时间拉伸恢复时长」合并成直接公式：
-//   输出帧 n 放在输出位置 base = n*S（帧长 W，50% 重叠，周期 Hann 窗）；
-//   该帧从输入位置 anchor 开始，以步长 r = 2^(cents/1200) 读取 W 个采样：
-//       y[k] = x(anchor + r*k)
-//   由于每帧锚点按 S 前进（1:1），整体保持时长；帧内以 r 倍速读取实现变调。
-//   anchor 在 ideal = base - L 附近 ±Δ 内做 WSOLA 互相关对齐，保证相邻帧
-//   在重叠区相位连续，避免梳状滤波声。
-//   固定引入 L 个采样的延迟（L = 3072 ≈ 64ms @48k），输入输出采样数一一对应，
-//   每块渲染进来多少帧就输出多少帧。
-
-#define MPS_W 1024
-#define MPS_HOP 512
-#define MPS_DELTA 192
-#define MPS_CORR 64
-#define MPS_RING 8192
-#define MPS_RING_MASK (MPS_RING - 1)
-#define MPS_ACC 16384
-#define MPS_ACC_MASK (MPS_ACC - 1)
-#define MPS_LATENCY 3072
-#define MPS_MAX_FRAMES 4096
-#define MPS_MAX_STREAMS 6
-
-static float gMPSWin[MPS_W];
-static int gMPSWinReady = 0;
-
-typedef struct {
-    uintptr_t key;       // AudioUnit 指针
-    int channels;        // 1 / 2
-    int interleaved;     // 1 = 单 buffer 交织；0 = 每声道一个 buffer（planar）
-    int active;          // 当前是否在变调处理
-    int layout;
-    int havePrev;
-    int busy;
-    float ratio;
-    int64_t lastAnchor;
-    int64_t inPos;
-    int64_t outPos;
-    uint64_t nextFrame;
-    float in[2][MPS_RING];
-    float acc[2][MPS_ACC];
-} MPSStream;
-
-static MPSStream gMPSStreams[MPS_MAX_STREAMS];
-static pthread_mutex_t gMPSRegLock = PTHREAD_MUTEX_INITIALIZER;
-
-static void MPSInit(void) {
-    if (gMPSWinReady) return;
-    for (int k = 0; k < MPS_W; k++) {
-        gMPSWin[k] = 0.5f * (1.0f - cosf(6.283185307179586f * (float)k / (float)MPS_W));
-    }
-    memset(gMPSStreams, 0, sizeof(gMPSStreams));
-    gMPSWinReady = 1;
-}
-
-static void MPSReset(MPSStream *s) {
-    memset(s->in, 0, sizeof(s->in));
-    memset(s->acc, 0, sizeof(s->acc));
-    s->inPos = 0;
-    s->outPos = 0;
-    s->nextFrame = 0;
-    s->lastAnchor = 0;
-    s->havePrev = 0;
-}
-
-// 读取输入环形缓冲（线性插值，越界返回 0）
-static inline float MPSRead(const MPSStream *s, int ch, double pos, int64_t inPos) {
-    if (pos < 0.0) return 0.0f;
-    int64_t i = (int64_t)pos;
-    if (i >= inPos) return 0.0f;
-    double frac = pos - (double)i;
-    float a = s->in[ch][(uint32_t)i & MPS_RING_MASK];
-    float b = 0.0f;
-    if (i + 1 < inPos) b = s->in[ch][(uint32_t)(i + 1) & MPS_RING_MASK];
-    return a + (float)((double)(b - a) * frac);
-}
-
-// 合成第 nextFrame 帧（在输入 [0, inPos) 可用时调用）
-static void MPSSynthFrame(MPSStream *s, int64_t inPos) {
-    int64_t base = (int64_t)s->nextFrame * MPS_HOP;
-    int64_t ideal = base - MPS_LATENCY;
-    double r = (double)s->ratio;
-    int64_t anchor = ideal;
-
-    // 完美衔接点大约在 ideal + (r-1)*HOP（上一帧的延续位置），围绕它搜索
-    int64_t center = ideal + (int64_t)llround((r - 1.0) * (double)MPS_HOP);
-    if (s->havePrev) {
-        int64_t prev = s->lastAnchor;
-        float bestScore = -1.0f;
-        int bestLam = 0;
-        for (int lam = -MPS_DELTA; lam <= MPS_DELTA; lam++) {
-            int64_t a = center + lam;
-            double corr = 0.0, energy = 0.0;
-            double pT = (double)prev + r * (double)MPS_HOP;
-            double pC = (double)a;
-            for (int k = 0; k < MPS_CORR; k++) {
-                float t = MPSRead(s, 0, pT, inPos);
-                float c = MPSRead(s, 0, pC, inPos);
-                corr += (double)t * (double)c;
-                energy += (double)c * (double)c;
-                pT += r;
-                pC += r;
-            }
-            float score = (float)((corr * corr) / (energy + 1e-9));
-            if (score > bestScore) {
-                bestScore = score;
-                bestLam = lam;
-            }
-        }
-        anchor = center + bestLam;
-    }
-    s->lastAnchor = anchor;
-    s->havePrev = 1;
-
-    int ch = s->channels;
-    for (int k = 0; k < MPS_W; k++) {
-        float w = gMPSWin[k];
-        double pos = (double)anchor + r * (double)k;
-        uint32_t oi = ((uint32_t)base + (uint32_t)k) & MPS_ACC_MASK;
-        s->acc[0][oi] += MPSRead(s, 0, pos, inPos) * w;
-        if (ch == 2) {
-            s->acc[1][oi] += MPSRead(s, 1, pos, inPos) * w;
-        }
-    }
-    s->nextFrame++;
-}
-
-// 渲染线程入口：outData 是某一层 AudioUnitRender 的 ioData
-static void MPSRender(uintptr_t key, AudioBufferList *io, uint32_t frames,
-                      int channels, int interleaved, int cents) {
-    if (!gMPSWinReady || !io || frames == 0 || frames > MPS_MAX_FRAMES) return;
-    if (channels < 1 || channels > 2) return;
-
-    MPSStream *s = NULL;
-    if (pthread_mutex_trylock(&gMPSRegLock) == 0) {
-        int empty = -1;
-        for (int i = 0; i < MPS_MAX_STREAMS; i++) {
-            if (gMPSStreams[i].key == key) { s = &gMPSStreams[i]; break; }
-            if (empty < 0 && gMPSStreams[i].key == 0) empty = i;
-        }
-        if (!s && empty >= 0) {
-            s = &gMPSStreams[empty];
-            s->key = key;
-            s->active = 0;
-            s->channels = channels;
-            s->interleaved = interleaved;
-            s->havePrev = 0;
-            s->inPos = 0;
-            s->outPos = 0;
-            s->nextFrame = 0;
-            s->lastAnchor = 0;
-        }
-        pthread_mutex_unlock(&gMPSRegLock);
-    }
-    if (!s) return;
-
-    // 同一流同一时刻只允许一个线程处理；已有线程在处理则本次原样旁路
-    if (__atomic_exchange_n(&s->busy, 1, __ATOMIC_ACQUIRE)) return;
-
-    if (cents == 0) {
-        if (s->active) s->active = 0;
-        __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
-        return;
-    }
-
-    // 校验 ioData 布局是否与格式一致
-    AudioBufferList *abl = io;
-    if (interleaved || channels == 1) {
-        if (abl->mNumberBuffers < 1) { __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE); return; }
-        AudioBuffer *b0 = &abl->mBuffers[0];
-        if (!b0->mData || b0->mDataByteSize < frames * (UInt32)(sizeof(float) * channels)) {
-            __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
-            return;
-        }
-    } else {
-        if (abl->mNumberBuffers < 2) { __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE); return; }
-        AudioBuffer *b0 = &abl->mBuffers[0];
-        AudioBuffer *b1 = &abl->mBuffers[1];
-        if (!b0->mData || !b1->mData ||
-            b0->mDataByteSize < frames * (UInt32)sizeof(float) ||
-            b1->mDataByteSize < frames * (UInt32)sizeof(float)) {
-            __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
-            return;
-        }
-    }
-
-    if (s->channels != channels || s->interleaved != interleaved) {
-        s->channels = channels;
-        s->interleaved = interleaved;
-        if (s->active) {
-            s->active = 0;
-            s->havePrev = 0;
-            s->inPos = 0;
-            s->outPos = 0;
-            s->nextFrame = 0;
-            s->lastAnchor = 0;
-        }
-    }
-    if (!s->active) {
-        MPSReset(s);
-        s->active = 1;
-    }
-    s->ratio = exp2f((float)cents / 1200.0f);
-
-    // 1) 写入本块输入到环形缓冲
-    {
-        int64_t ip = s->inPos;
-        if (interleaved) {
-            const float *src = (const float *)abl->mBuffers[0].mData;
-            if (channels == 2) {
-                for (uint32_t i = 0; i < frames; i++) {
-                    uint32_t idx = (uint32_t)(ip + (int64_t)i) & MPS_RING_MASK;
-                    s->in[0][idx] = src[i * 2];
-                    s->in[1][idx] = src[i * 2 + 1];
-                }
-            } else {
-                for (uint32_t i = 0; i < frames; i++) {
-                    float v = src[i];
-                    uint32_t idx = (uint32_t)(ip + (int64_t)i) & MPS_RING_MASK;
-                    s->in[0][idx] = v;
-                    s->in[1][idx] = v;
-                }
-            }
-        } else {
-            const float *l = (const float *)abl->mBuffers[0].mData;
-            const float *r = (channels == 2) ? (const float *)abl->mBuffers[1].mData : l;
-            for (uint32_t i = 0; i < frames; i++) {
-                uint32_t idx = (uint32_t)(ip + (int64_t)i) & MPS_RING_MASK;
-                s->in[0][idx] = l[i];
-                s->in[1][idx] = r[i];
-            }
-        }
-        s->inPos += (int64_t)frames;
-    }
-
-    const int64_t inPos = s->inPos;
-    const double r = (double)s->ratio;
-
-    // 2) 生成所有输入已就绪的输出帧（最迟可读到 anchor + r*(W-1)+1）
-    while (1) {
-        int64_t base = (int64_t)s->nextFrame * MPS_HOP;
-        int64_t ideal = base - MPS_LATENCY;
-        double maxNeed = (double)ideal + (r - 1.0) * (double)MPS_HOP +
-                         (double)MPS_DELTA + r * (double)MPS_W + 4.0;
-        if (maxNeed > (double)inPos) break;
-        MPSSynthFrame(s, inPos);
-    }
-
-    // 3) 输出 frames 个采样（重叠相加完成，可安全取出并清零）
-    if (interleaved) {
-        float *dst = (float *)abl->mBuffers[0].mData;
-        if (channels == 2) {
-            for (uint32_t i = 0; i < frames; i++) {
-                uint32_t ai = (uint32_t)s->outPos & MPS_ACC_MASK;
-                float l = s->acc[0][ai];
-                float rr = s->acc[1][ai];
-                s->acc[0][ai] = 0.0f;
-                s->acc[1][ai] = 0.0f;
-                s->outPos++;
-                dst[i * 2] = l;
-                dst[i * 2 + 1] = rr;
-            }
-        } else {
-            for (uint32_t i = 0; i < frames; i++) {
-                uint32_t ai = (uint32_t)s->outPos & MPS_ACC_MASK;
-                float l = s->acc[0][ai];
-                s->acc[0][ai] = 0.0f;
-                s->acc[1][ai] = 0.0f;
-                s->outPos++;
-                dst[i] = l;
-            }
-        }
-    } else {
-        float *dl = (float *)abl->mBuffers[0].mData;
-        float *dr = (channels == 2) ? (float *)abl->mBuffers[1].mData : dl;
-        for (uint32_t i = 0; i < frames; i++) {
-            uint32_t ai = (uint32_t)s->outPos & MPS_ACC_MASK;
-            float l = s->acc[0][ai];
-            float rr = s->acc[1][ai];
-            s->acc[0][ai] = 0.0f;
-            s->acc[1][ai] = 0.0f;
-            s->outPos++;
-            dl[i] = l;
-            if (channels == 2) dr[i] = rr;
-        }
-    }
-
-    __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
-}
-
-// ============================================================================
-//                           Audio daemon (audiomxd)
-// ============================================================================
-
-static OSStatus (*gMPOrigAudioUnitRender)(AudioUnit unit,
-                                          AudioUnitRenderActionFlags *ioActionFlags,
-                                          const AudioTimeStamp *inTimeStamp,
-                                          UInt32 inOutputBusNumber,
-                                          UInt32 inNumberFrames,
-                                          AudioBufferList *ioData) = NULL;
-
-static pthread_key_t gMPDepthKey;
-static int gMPDepthKeyReady = 0;
-static int gMPHookInstalled = 0;
-static int gMPDaemonLogCount = 0;
-
-// 每 (unit) 的输出格式缓存（只在渲染线程第一次见到该 unit 时查一次）
-typedef struct {
-    uintptr_t key;
-    int8_t used;
-    int8_t valid;
-    int8_t channels;
-    int8_t interleaved;
-} MPFmtSlot;
-static MPFmtSlot gMPFmtSlots[8];
-static int gMPFmtNext = 0;
-static pthread_mutex_t gMPFmtLock = PTHREAD_MUTEX_INITIALIZER;
-
-static int MPGetOutputFormat(AudioUnit unit, UInt32 bus, int *outCh, int *outInterleaved) {
-    if (pthread_mutex_trylock(&gMPFmtLock) != 0) return 0;
-    uintptr_t key = (uintptr_t)unit;
-    for (int i = 0; i < 8; i++) {
-        if (gMPFmtSlots[i].used && gMPFmtSlots[i].key == key) {
-            int ok = gMPFmtSlots[i].valid;
-            if (ok) {
-                *outCh = gMPFmtSlots[i].channels;
-                *outInterleaved = gMPFmtSlots[i].interleaved;
-            }
-            pthread_mutex_unlock(&gMPFmtLock);
-            return ok;
-        }
-    }
-
-    AudioStreamBasicDescription f;
-    memset(&f, 0, sizeof(f));
-    UInt32 fsz = sizeof(f);
-    OSStatus st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
-                                       kAudioUnitScope_Output, bus, &f, &fsz);
-    int valid = 0, ch = 0, inter = 0;
-    if (st == noErr && fsz == sizeof(f) &&
-        f.mFormatID == kAudioFormatLinearPCM &&
-        (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
-        f.mBitsPerChannel == 32 &&
-        f.mChannelsPerFrame >= 1 && f.mChannelsPerFrame <= 2 &&
-        f.mSampleRate >= 8000.0 && f.mSampleRate <= 192000.0) {
-        ch = (int)f.mChannelsPerFrame;
-        inter = (f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 0 : 1;
-        UInt32 expectFrame = inter ? (UInt32)(ch * 4) : 4u;
-        if (f.mBytesPerFrame == expectFrame) valid = 1;
-    }
-
-    int idx = gMPFmtNext % 8;
-    gMPFmtNext++;
-    gMPFmtSlots[idx].key = key;
-    gMPFmtSlots[idx].used = 1;
-    gMPFmtSlots[idx].valid = (int8_t)valid;
-    gMPFmtSlots[idx].channels = (int8_t)ch;
-    gMPFmtSlots[idx].interleaved = (int8_t)inter;
-
-    if (gMPDaemonLogCount < 12) {
-        gMPDaemonLogCount++;
-        // 一次性诊断日志（每个新 unit 一次），不在热路径重复
-        MPLog(@"daemon: new unit %p sr=%.0f ch=%d noninterleaved=%d valid=%d (st=%d flags=0x%x)",
-              (void *)key, f.mSampleRate, (int)f.mChannelsPerFrame,
-              (f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 1 : 0, valid, (int)st,
-              (unsigned)f.mFormatFlags);
-    }
-    pthread_mutex_unlock(&gMPFmtLock);
-    if (valid) {
-        *outCh = ch;
-        *outInterleaved = inter;
-    }
-    return valid;
-}
-
-static OSStatus MPAudioUnitRenderHook(AudioUnit unit,
-                                      AudioUnitRenderActionFlags *ioActionFlags,
-                                      const AudioTimeStamp *inTimeStamp,
-                                      UInt32 inOutputBusNumber,
-                                      UInt32 inNumberFrames,
-                                      AudioBufferList *ioData) {
-    int depth = 0;
-    if (gMPDepthKeyReady) {
-        depth = (int)(intptr_t)pthread_getspecific(gMPDepthKey);
-        pthread_setspecific(gMPDepthKey, (void *)(intptr_t)(depth + 1));
-    }
-    OSStatus st = gMPOrigAudioUnitRender(unit, ioActionFlags, inTimeStamp,
-                                         inOutputBusNumber, inNumberFrames, ioData);
-    if (gMPDepthKeyReady) {
-        pthread_setspecific(gMPDepthKey, (void *)(intptr_t)depth);
-    }
-
-    // 只处理最外层渲染的输出总线 0（系统最终混音输出）；嵌套渲染/麦克风总线不碰
-    if (st == noErr && depth == 0 && unit && ioData &&
-        inOutputBusNumber == 0 && inNumberFrames > 0 && inNumberFrames <= MPS_MAX_FRAMES) {
-        int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-        if (cents != 0) {
-            int ch = 0, inter = 0;
-            if (MPGetOutputFormat(unit, inOutputBusNumber, &ch, &inter)) {
-                MPSRender((uintptr_t)unit, ioData, inNumberFrames, ch, inter, cents);
-            }
-        }
-    }
-    return st;
-}
-
-static int gMPNotifyToken = 0;
-
-static void MPDaemonApplyState(int64_t state) {
-    int semis = MPClampSemitones((int)state);
-    int cents = semis * 100;
-    int old = __atomic_exchange_n(&gMPDesiredCents, cents, __ATOMIC_ACQ_REL);
-    if (old != cents) {
-        MPLog(@"daemon: pitch -> %+d semitones (%d cents)", semis, cents);
-    }
-}
-
-static void MPDaemonInstall(void) {
-    MPSInit();
-    if (!gMPHookInstalled) {
-        pthread_key_create(&gMPDepthKey, NULL);
-        gMPDepthKeyReady = 1;
-        MSHookFunction((void *)AudioUnitRender,
-                       (void *)MPAudioUnitRenderHook,
-                       (void **)&gMPOrigAudioUnitRender);
-        gMPHookInstalled = 1;
-        MPLog(@"daemon: AudioUnitRender hook installed in %@", NSProcessInfo.processInfo.processName);
-    }
-
-    uint64_t state = 0;
-    int t = 0;
-    if (notify_register_check(kMPNotifyName.UTF8String, &t) == NOTIFY_STATUS_OK) {
-        notify_get_state(t, &state);
-        notify_cancel(t);
-    }
-    MPDaemonApplyState((int64_t)state);
-
-    notify_register_dispatch(kMPNotifyName.UTF8String, &gMPNotifyToken,
-                             dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
-                             ^(int token) {
-        uint64_t s = 0;
-        if (notify_get_state(token, &s) != NOTIFY_STATUS_OK) return;
-        MPDaemonApplyState((int64_t)s);
-    });
-}
-
-// ============================================================================
-//                       Music App UI (悬浮按钮 + 调音面板)
-// ============================================================================
 
 static int gMPUIToken = 0;
 
@@ -888,7 +399,6 @@ static NSString *const kMPPosYKey = @"com.hkx.musicpitch.entry.y";
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)note {
-    if (!gMPIsMusic) return;
     UIWindow *key = nil;
     if ([note.object isKindOfClass:[UIWindow class]]) key = (UIWindow *)note.object;
     if (!key) key = MPFindHostWindow();
@@ -1078,22 +588,18 @@ static void MPTryStartMusicUI(int attempt) {
 }
 
 // ============================================================================
+
+// ============================================================================
 //                                   entry
 // ============================================================================
 
 %ctor {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName;
-        if ([proc isEqualToString:@"audiomxd"] || [proc isEqualToString:@"mediaserverd"]) {
-            gMPIsDaemon = YES;
-            MPLog(@"loaded into %@", proc);
-            MPDaemonInstall();
-        } else if ([proc isEqualToString:@"Music"]) {
-            gMPIsMusic = YES;
-            MPLog(@"loaded into Music (UI only, no audio hooks)");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                MPTryStartMusicUI(0);
-            });
-        }
+        if (![proc isEqualToString:@"Music"]) return;
+        MPLog(@"loaded into Music (UI only, no audio code)");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MPTryStartMusicUI(0);
+        });
     }
 }
