@@ -129,6 +129,12 @@ static uint32_t gMPFeedFrames = 0;
 
 static _Thread_local int tMPInPitchRender = 0;
 
+// 控制队列（非实时线程）：格式查询与 AU 创建都在这里做，渲染线程只读缓存
+static dispatch_queue_t gMPControlQueue = NULL;
+static _Atomic int gMPProbePending = 0;
+static _Atomic int gMPRenderLogCount = 0;
+static _Atomic int gMPProbeLogCount = 0;
+
 typedef struct {
     AudioBufferList list;
     AudioBuffer extra;
@@ -222,6 +228,85 @@ static void MPMixerRemove(AudioUnit unit) {
     pthread_mutex_unlock(&gMPMixersLock);
 }
 
+static void MPProbeFormatOnControlQueue(AudioUnit unit, uint64_t epoch) {
+    if (!unit) return;
+    pthread_mutex_lock(&gMPPitchLock);
+
+    // 确认该单元仍在混音单元表里（并且持有 gMPMixersLock 直到取完属性，
+    // AudioComponentInstanceDispose 的 hook 会在释放前先拿这把锁并摘除，
+    // 因此不会在已释放的 AudioUnit 上取属性）。
+    pthread_mutex_lock(&gMPMixersLock);
+    BOOL registered = NO;
+    for (int i = 0; i < kMPMaxMixers; i++) {
+        if (gMPMixers[i].used && gMPMixers[i].unit == unit) { registered = YES; break; }
+    }
+    if (!registered) {
+        pthread_mutex_unlock(&gMPMixersLock);
+        pthread_mutex_unlock(&gMPPitchLock);
+        return;
+    }
+
+    AudioStreamBasicDescription f;
+    memset(&f, 0, sizeof(f));
+    UInt32 fsz = sizeof(f);
+    OSStatus fs = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
+                                       kAudioUnitScope_Output, 0, &f, &fsz);
+    pthread_mutex_unlock(&gMPMixersLock);
+
+    if (fs == noErr && fsz == sizeof(f)) {
+        MPAudioLayout layout = MPAudioLayoutUnsupported;
+        int ch = 0;
+        if (MPLayoutFromFormat(&f, &layout, &ch)) {
+            BOOL changed = !gMPFmtValid || (uintptr_t)unit != gMPFmtUnit ||
+                           memcmp(&f, &gMPFmt, sizeof(f)) != 0;
+            if (changed) {
+                gMPFmt = f;
+                gMPLayout = layout;
+                gMPChannels = ch;
+                gMPFmtValid = YES;
+                gMPFmtUnit = (uintptr_t)unit;
+                gMPFmtEpoch = epoch;
+                MPPitchDisposeLocked();
+                MPLog(@"probe: mixer fmt ok unit=%p sr=%.0f ch=%d layout=%d", unit, f.mSampleRate, ch, layout);
+            } else {
+                gMPFmtEpoch = epoch;
+            }
+            int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
+            if (cents != 0) {
+                if (!gMPPitchReady) {
+                    MPPitchEnsureLocked(&gMPFmt, gMPLayout, cents);
+                } else if (gMPPitchAU) {
+                    AudioUnitSetParameter(gMPPitchAU, kNewTimePitchParam_Pitch,
+                                          kAudioUnitScope_Global, 0, (Float32)cents, 0);
+                    gMPAppliedCents = cents;
+                }
+            }
+        } else {
+            if (__atomic_fetch_add(&gMPProbeLogCount, 1, __ATOMIC_RELAXED) < 4) {
+                MPLog(@"probe: unsupported fmt id=0x%x flags=0x%x ch=%u bpf=%u sr=%.0f",
+                      (unsigned)f.mFormatID, (unsigned)f.mFormatFlags,
+                      (unsigned)f.mChannelsPerFrame, (unsigned)f.mBytesPerFrame, f.mSampleRate);
+            }
+            gMPFmtValid = NO;
+            gMPFmtUnit = (uintptr_t)unit;
+            gMPFmtEpoch = epoch;
+            gMPLayout = MPAudioLayoutUnsupported;
+            MPPitchDisposeLocked();
+        }
+    } else {
+        if (__atomic_fetch_add(&gMPProbeLogCount, 1, __ATOMIC_RELAXED) < 4) {
+            MPLog(@"probe: GetProperty failed fs=%d fsz=%u", (int)fs, (unsigned)fsz);
+        }
+        gMPFmtValid = NO;
+        gMPFmtUnit = (uintptr_t)unit;
+        gMPFmtEpoch = epoch;
+        gMPLayout = MPAudioLayoutUnsupported;
+        MPPitchDisposeLocked();
+    }
+    pthread_mutex_unlock(&gMPPitchLock);
+}
+
+static void MPPitchDisposeLocked(void);
 static void MPPitchDisposeLocked(void) {
     if (gMPPitchAU) {
         AudioUnit au = gMPPitchAU;
@@ -477,18 +562,18 @@ static void MPControlSetSemitones(int semis) {
     int cents = semis * 100;
     __atomic_store_n(&gMPDesiredCents, cents, __ATOMIC_RELEASE);
 
-    pthread_mutex_lock(&gMPPitchLock);
     if (cents == 0) {
+        pthread_mutex_lock(&gMPPitchLock);
         MPPitchDisposeLocked();
-    } else if (gMPFmtValid) {
-        if (!gMPPitchReady) {
-            MPPitchEnsureLocked(&gMPFmt, gMPLayout, cents);
-        } else if (gMPPitchAU) {
-            AudioUnitSetParameter(gMPPitchAU, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, (Float32)cents, 0);
-            gMPAppliedCents = cents;
-        }
+        pthread_mutex_unlock(&gMPPitchLock);
+        MPLog(@"control: semitones=0 (bypass)");
+        return;
     }
-    pthread_mutex_unlock(&gMPPitchLock);
+    AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
+    if (active) {
+        uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
+        MPProbeFormatOnControlQueue(active, epoch);
+    }
     MPLog(@"control: semitones=%d cents=%d (%s)", semis, cents, gMPPitchReady ? "unit ready" : "deferred");
 }
 
@@ -504,6 +589,7 @@ static void MPDaemonStartControl(void) {
     }
     int semis = MPClampSemitones((int)(int64_t)state);
     dispatch_queue_t q = dispatch_queue_create("com.hkx.musicpitch.control", DISPATCH_QUEUE_SERIAL);
+    gMPControlQueue = q;
     dispatch_async(q, ^{
         MPControlSetSemitones(semis);
     });
@@ -522,23 +608,29 @@ static void MPDaemonStartControl(void) {
     OSStatus st = %orig;
     if (st == noErr && gMPIsDaemon) {
         MPMixerRegister(unit);
+        AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
+        int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
+        if (active && cents != 0 && gMPControlQueue) {
+            uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
+            dispatch_async(gMPControlQueue, ^{
+                MPProbeFormatOnControlQueue(active, epoch);
+            });
+        }
     }
     return st;
 }
 
 %hookf(OSStatus, AudioUnitUninitialize, AudioUnit unit) {
+    // 先摘除再实际反初始化：保证控制队列 probe 不会操作正在销毁的单元
+    if (gMPIsDaemon) MPMixerRemove(unit);
     OSStatus st = %orig;
-    if (st == noErr && gMPIsDaemon) {
-        MPMixerRemove(unit);
-    }
     return st;
 }
 
 %hookf(OSStatus, AudioComponentInstanceDispose, AudioComponentInstance inst) {
+    // 同上：先摘除（MPMixerRemove 只做指针比较，不访问该单元内部）
+    if (gMPIsDaemon && inst) MPMixerRemove((AudioUnit)inst);
     OSStatus st = %orig;
-    if (st == noErr && gMPIsDaemon && inst) {
-        MPMixerRemove((AudioUnit)inst);
-    }
     return st;
 }
 
@@ -555,51 +647,34 @@ static void MPDaemonStartControl(void) {
     AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
     if (!active || unit != active) return st;
 
-    // 即使当前是原调（0 半音），也顺便缓存混音单元的格式，
-    // 这样用户真正调音时可以由控制队列提前创建变调单元，避免首次在实时线程里创建。
-    if (pthread_mutex_trylock(&gMPPitchLock) != 0) return st;
+    int rc = __atomic_fetch_add(&gMPRenderLogCount, 1, __ATOMIC_RELAXED);
+    if (rc < 6) {
+        MPLog(@"render: active mixer unit=%p frames=%u desired=%d ready=%d fmtValid=%d fmtUnit=%p",
+              unit, (unsigned)inNumberFrames,
+              __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE),
+              gMPPitchReady ? 1 : 0, gMPFmtValid ? 1 : 0, (void *)gMPFmtUnit);
+    }
 
-    active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
-    if (active == unit) {
-        uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
-        if (epoch != gMPFmtEpoch || (uintptr_t)unit != gMPFmtUnit) {
-            AudioStreamBasicDescription f;
-            memset(&f, 0, sizeof(f));
-            UInt32 fsz = sizeof(f);
-            OSStatus fs = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
-                                               kAudioUnitScope_Output, 0, &f, &fsz);
-            MPAudioLayout layout = MPAudioLayoutUnsupported;
-            int ch = 0;
-            if (fs == noErr && fsz == sizeof(f) && MPLayoutFromFormat(&f, &layout, &ch)) {
-                BOOL changed = !gMPFmtValid || (uintptr_t)unit != gMPFmtUnit ||
-                               memcmp(&f, &gMPFmt, sizeof(f)) != 0;
-                gMPFmt = f;
-                gMPFmtValid = YES;
-                gMPFmtUnit = (uintptr_t)unit;
-                gMPFmtEpoch = epoch;
-                gMPLayout = layout;
-                gMPChannels = ch;
-                if (changed) {
-                    MPPitchDisposeLocked();
-                }
-            } else {
-                gMPFmtValid = NO;
-                gMPFmtUnit = (uintptr_t)unit;
-                gMPFmtEpoch = epoch;
-                gMPLayout = MPAudioLayoutUnsupported;
-                MPPitchDisposeLocked();
-            }
+    // 实时线程：只读缓存状态；格式查询/AU 创建一律交给控制队列
+    if (!(gMPFmtValid && gMPFmtUnit == (uintptr_t)unit)) {
+        if (gMPControlQueue && __atomic_exchange_n(&gMPProbePending, 1, __ATOMIC_ACQ_REL) == 0) {
+            uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
+            dispatch_async(gMPControlQueue, ^{
+                __atomic_store_n(&gMPProbePending, 0, __ATOMIC_RELEASE);
+                MPProbeFormatOnControlQueue(unit, epoch);
+            });
         }
-        if (gMPFmtValid) {
-            int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-            if (cents != 0) {
-                if (!gMPPitchReady) {
-                    MPPitchEnsureLocked(&gMPFmt, gMPLayout, cents);
-                }
-                if (gMPPitchReady) {
-                    MPPitchProcessLocked(ioData, inNumberFrames, inTimeStamp);
-                }
-            }
+        return st;
+    }
+
+    int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
+    if (cents == 0) return st;
+
+    if (pthread_mutex_trylock(&gMPPitchLock) != 0) return st;
+    if ((AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE) == unit &&
+        gMPFmtValid && gMPFmtUnit == (uintptr_t)unit) {
+        if (gMPPitchReady && gMPPitchAU) {
+            MPPitchProcessLocked(ioData, inNumberFrames, inTimeStamp);
         }
     }
     pthread_mutex_unlock(&gMPPitchLock);
@@ -643,8 +718,42 @@ static NSString *MPNoteNameForShift(int semis) {
     return names[idx];
 }
 
+// 透明穿透容器：空白区域不拦截触摸，只有按钮/滑杆响应
+@interface MPOverlayRootView : UIView
+@end
+@implementation MPOverlayRootView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v;
+}
+@end
+
+// 找 Music 当前前台场景里的宿主窗口（不自己新建 UIWindow，避免 iOS 17 场景生命周期冲突）
+static UIWindow *MPFindHostWindow(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) return nil;
+    UIWindow *fallback = nil;
+    for (UIScene *s in app.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (s.activationState != UISceneActivationStateForegroundActive) {
+            if (!fallback && ws.windows.count > 0) fallback = ws.windows.firstObject;
+            continue;
+        }
+        for (UIWindow *win in ws.windows) {
+            if (win.isKeyWindow && !win.hidden) return win;
+        }
+        for (UIWindow *win in ws.windows) {
+            if (!win.hidden && win.alpha > 0.01) return win;
+        }
+        if (ws.windows.count > 0) return ws.windows.firstObject;
+    }
+    return fallback;
+}
+
 @interface MPFlutterController : NSObject
-@property (nonatomic, strong) UIWindow *overlayWindow;
+@property (nonatomic, weak) UIWindow *overlayWindow;
+@property (nonatomic, strong) UIView *overlayRoot;
 @property (nonatomic, strong) UIButton *entryButton;
 @property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UIVisualEffectView *panel;
@@ -667,31 +776,19 @@ static NSString *MPNoteNameForShift(int semis) {
     return self;
 }
 
-- (void)buildUI {
-    UIApplication *app = UIApplication.sharedApplication;
-    UIWindowScene *scene = nil;
-    for (UIScene *s in app.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene *)s;
-            break;
-        }
-    }
-    UIWindow *w = nil;
-    if (scene) {
-        w = [[UIWindow alloc] initWithWindowScene:scene];
-    } else {
-        w = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    }
-    w.windowLevel = UIWindowLevelAlert + 1;
-    w.backgroundColor = UIColor.clearColor;
-    UIViewController *vc = [[UIViewController alloc] init];
-    vc.view.backgroundColor = UIColor.clearColor;
-    vc.view.userInteractionEnabled = YES;
-    w.rootViewController = vc;
-    w.hidden = NO;
+- (BOOL)buildUI {
+    UIWindow *w = MPFindHostWindow();
+    if (!w) return NO;
     self.overlayWindow = w;
 
-    UIView *root = vc.view;
+    MPOverlayRootView *layerRoot = [[MPOverlayRootView alloc] initWithFrame:w.bounds];
+    layerRoot.backgroundColor = UIColor.clearColor;
+    layerRoot.userInteractionEnabled = YES;
+    layerRoot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [w addSubview:layerRoot];
+    self.overlayRoot = layerRoot;
+
+    UIView *root = layerRoot;
     CGRect bounds = root.bounds;
 
     // ---- 悬浮入口按钮 ----
@@ -845,7 +942,8 @@ static NSString *MPNoteNameForShift(int semis) {
     [content addSubview:hint];
 
     [self refreshUI];
-    MPLog(@"UI ready bounds=%.0fx%.0f initial=%d", bounds.size.width, bounds.size.height, self.semitones);
+    MPLog(@"UI ready bounds=%.0fx%.0f initial=%d host=%@", bounds.size.width, bounds.size.height, self.semitones, NSStringFromClass([w class]));
+    return YES;
 }
 
 - (void)applySemitones:(int)semis notify:(BOOL)shouldNotify {
@@ -948,27 +1046,35 @@ static NSString *MPNoteNameForShift(int semis) {
 
 @end
 
-static void MPStartMusicUI(void) {
-    if (gMPController) return;
-    MPFlutterController *c = [[MPFlutterController alloc] init];
-    gMPController = c;
-    [c buildUI];
+static BOOL MPStartMusicUI(void) {
+    if (gMPController) return YES;
+    @try {
+        MPFlutterController *c = [[MPFlutterController alloc] init];
+        if ([c buildUI]) {
+            gMPController = c;
+            return YES;
+        }
+        if (c.overlayRoot) [c.overlayRoot removeFromSuperview];
+    } @catch (NSException *e) {
+        MPLog(@"UI exception: %@ - %@", e.name, e.reason);
+    }
+    gMPController = nil;
+    return NO;
 }
 
 static void MPTryStartMusicUI(int attempt) {
     if (gMPController) return;
-    UIApplication *app = UIApplication.sharedApplication;
-    BOOL hasScene = NO;
-    for (UIScene *s in app.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]]) { hasScene = YES; break; }
+    if (MPStartMusicUI()) {
+        MPLog(@"UI attached at attempt %d", attempt);
+        return;
     }
-    if (!hasScene && attempt < 12) {
+    if (attempt < 30) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             MPTryStartMusicUI(attempt + 1);
         });
-        return;
+    } else {
+        MPLog(@"UI gave up: no host window after %d attempts", attempt);
     }
-    MPStartMusicUI();
 }
 
 // ============================================================================
@@ -976,16 +1082,18 @@ static void MPTryStartMusicUI(int attempt) {
 // ============================================================================
 
 %ctor {
-    NSString *proc = NSProcessInfo.processInfo.processName;
-    if ([proc isEqualToString:@"mediaserverd"]) {
-        gMPIsDaemon = YES;
-        MPLog(@"loaded into mediaserverd");
-        MPDaemonStartControl();
-    } else if ([proc isEqualToString:@"Music"]) {
-        gMPIsMusic = YES;
-        MPLog(@"loaded into Music");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            MPTryStartMusicUI(0);
-        });
+    @autoreleasepool {
+        NSString *proc = NSProcessInfo.processInfo.processName;
+        if ([proc isEqualToString:@"mediaserverd"] || [proc isEqualToString:@"mediaplaybackd"]) {
+            gMPIsDaemon = YES;
+            MPLog(@"loaded into %@", proc);
+            MPDaemonStartControl();
+        } else if ([proc isEqualToString:@"Music"]) {
+            gMPIsMusic = YES;
+            MPLog(@"loaded into Music");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MPTryStartMusicUI(0);
+            });
+        }
     }
 }
