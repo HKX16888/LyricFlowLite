@@ -555,13 +555,12 @@ static void MPDaemonStartControl(void) {
     AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
     if (!active || unit != active) return st;
 
-    int desired = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-    if (desired == 0) return st;
-
+    // 即使当前是原调（0 半音），也顺便缓存混音单元的格式，
+    // 这样用户真正调音时可以由控制队列提前创建变调单元，避免首次在实时线程里创建。
     if (pthread_mutex_trylock(&gMPPitchLock) != 0) return st;
 
     active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
-    if (active == unit && __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE) != 0) {
+    if (active == unit) {
         uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
         if (epoch != gMPFmtEpoch || (uintptr_t)unit != gMPFmtUnit) {
             AudioStreamBasicDescription f;
@@ -956,6 +955,22 @@ static void MPStartMusicUI(void) {
     [c buildUI];
 }
 
+static void MPTryStartMusicUI(int attempt) {
+    if (gMPController) return;
+    UIApplication *app = UIApplication.sharedApplication;
+    BOOL hasScene = NO;
+    for (UIScene *s in app.connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) { hasScene = YES; break; }
+    }
+    if (!hasScene && attempt < 12) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MPTryStartMusicUI(attempt + 1);
+        });
+        return;
+    }
+    MPStartMusicUI();
+}
+
 // ============================================================================
 //                                   entry
 // ============================================================================
@@ -969,21 +984,8 @@ static void MPStartMusicUI(void) {
     } else if ([proc isEqualToString:@"Music"]) {
         gMPIsMusic = YES;
         MPLog(@"loaded into Music");
-        __block int tries = 0;
-        __block void (^retry)(void);
-        retry = ^{
-            if (gMPController) return;
-            UIApplication *app = UIApplication.sharedApplication;
-            BOOL hasScene = NO;
-            for (UIScene *s in app.connectedScenes) {
-                if ([s isKindOfClass:[UIWindowScene class]]) { hasScene = YES; break; }
-            }
-            if (!hasScene && ++tries < 12) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
-                return;
-            }
-            MPStartMusicUI();
-        };
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MPTryStartMusicUI(0);
+        });
     }
 }
