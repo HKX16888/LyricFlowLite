@@ -1,7 +1,8 @@
-# MusicPitch —— Apple Music 音乐升调/降调（变调不变速）
-# 在 mediaserverd 的 AudioUnitRender('mcmx' 系统混音) 上用 AUNewTimePitch 做实时变调，
-# Music App 内提供可拖动悬浮按钮 + 调音面板，通过 notifyd 全局状态跨进程传半音数。
-# UIKit/QuartzCore 用 weak_framework 弱链接：mediaserverd 不加载 UIKit，只有 Music 进程用 UI。
+# MusicPitch 0.3.0 —— Apple Music 内「升调 / 降调」（变调不变速）
+# 音频：只在系统音频服务进程 audiomxd（iOS 17+）/ mediaserverd（iOS 15/16）里
+#       hook AudioUnitRender，对最外层输出总线做纯 C 实时 WSOLA 变调；
+#       Music 进程不安装任何音频 hook，只挂悬浮按钮和调音面板。
+# UIKit/QuartzCore 用 weak_framework 弱链接：音频守护进程不加载 UIKit，只有 Music 用 UI。
 
 ARCHS = arm64 arm64e
 
@@ -21,4 +22,5 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 
 after-install::
 	killall -9 Music >/dev/null 2>&1 || true
+	killall -9 audiomxd >/dev/null 2>&1 || true
 	killall -9 mediaserverd >/dev/null 2>&1 || true

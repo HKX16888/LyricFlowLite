@@ -1,17 +1,22 @@
-// MusicPitch 0.1.0
-// 给 Apple Music 加「升调 / 降调」（变调不变速）的越狱插件。
+// MusicPitch 0.3.0 —— 回到 Apple Music App 内实现「升调 / 降调」
 //
-// 原理：
-//   1. 在 mediaserverd 里 hook AudioUnitRender，找到系统混音用的
-//      MultiChannelMixer（'mcmx'）输出，在它的输出缓冲上做实时变调；
-//      变调由 Apple 的 AUNewTimePitch（kAudioUnitSubType_NewTimePitch）完成，
-//      rate 固定 1.0、pitch 以音分为单位（±1200 = ±12 半音），只改音高不改速度。
-//      普通 AVPlayer / MTAudioProcessingTap 对 Apple Music 的 DRM/HLS 流无效，
-//      因此只能在系统音频混音处处理（对当前正在播放的系统混音生效）。
-//   2. 在 Music App 里（弱链接 UIKit，mediaserverd 不会加载 UIKit）显示一个
-//      可拖动的悬浮按钮和调音面板，通过 notifyd 的全局 state 把半音数传给
-//      mediaserverd（Music 沙盒无法直接写系统文件）。
-//   3. 0 半音 = 原调，直接旁路不创建变调单元。
+// 0.3.0 相对 0.1.x 的关键变化（针对 iOS 17 音乐闪退 + 没有效果）：
+//   1. iOS 17 起系统音频渲染从 mediaserverd 拆到了 audiomxd。本插件现在只在
+//      真正的音频服务进程 audiomxd / mediaserverd 里挂钩 AudioUnitRender，
+//      Music App 进程里不安装任何音频 hook，只负责显示界面 —— 不再动 Music
+//      自己的 AudioUnit 调用，避免音乐闪退。
+//   2. 渲染线程严格实时安全：纯 C 的 WSOLA 变调（读采样 + 线性插值 + 重叠相加），
+//      没有 ObjC、没有 malloc、没有阻塞锁、没有文件日志、没有嵌套 AudioUnitRender；
+//      只处理最外层 AudioUnitRender（depth==0）的输出总线 0，输入/麦克风总线不碰。
+//   3. 先通过 AudioUnitGetProperty(StreamFormat) 确认输出确实是 float32 PCM
+//      (1~2 声道) 才处理，其它格式原样旁路。
+//   4. 0 半音完全旁路；变调只改音高不改速度（-12 ~ +12 半音，一个八度）。
+//   5. 界面重做：Music 内悬浮毛玻璃圆形音符按钮（可拖动、位置记忆），点开
+//      圆角毛玻璃面板：大号读数、整数半音滑杆、−1/还原/+1 按钮、触感反馈，
+//      配色跟随 Apple Music 红色。空白处触摸穿透，不影响 Music 操作。
+//
+// 日志：Music 沙盒 Library/Caches/MusicPitch.log；
+//       音频守护进程尽量写 /var/mobile/Library/Caches/MusicPitch.log（失败则 /tmp）。
 
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -21,12 +26,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <pthread.h>
-#import <stdatomic.h>
-#import <string.h>
-#import <math.h>
-#import <stdlib.h>
-#import <unistd.h>
 #import <substrate.h>
+#import <math.h>
+#import <string.h>
+#import <stdlib.h>
+#import <stdint.h>
 
 static NSString *const kMPNotifyName = @"com.hkx.musicpitch.semitones";
 static const int kMPMinSemitones = -12;
@@ -34,6 +38,10 @@ static const int kMPMaxSemitones = 12;
 
 static BOOL gMPIsDaemon = NO;
 static BOOL gMPIsMusic = NO;
+
+// 目标半音（音分，1 半音 = 100 音分）。UI 写 notifyd，daemon 的 notify 回调写这里；
+// 渲染线程用 acquire load 读取。
+static int gMPDesiredCents = 0;
 
 static int MPClampSemitones(int s) {
     if (s < kMPMinSemitones) s = kMPMinSemitones;
@@ -53,13 +61,23 @@ static void MPLog(NSString *fmt, ...) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (gMPIsDaemon) {
-            logPath = @"/var/mobile/Library/Caches/MusicPitch.log";
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSArray<NSString *> *cands = @[ @"/var/mobile/Library/Caches/MusicPitch.log",
+                                            @"/tmp/MusicPitch.log" ];
+            for (NSString *p in cands) {
+                if ([fm createFileAtPath:p contents:nil attributes:nil] ||
+                    [fm fileExistsAtPath:p]) {
+                    logPath = p;
+                    break;
+                }
+            }
         } else {
             NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
             NSString *dir = dirs.firstObject ?: NSTemporaryDirectory();
             logPath = [dir stringByAppendingPathComponent:@"MusicPitch.log"];
         }
     });
+    if (!logPath) return;
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
         if (![fm fileExistsAtPath:logPath]) {
@@ -78,619 +96,459 @@ static void MPLog(NSString *fmt, ...) {
 }
 
 // ============================================================================
-//                          mediaserverd audio engine
+//                        Real-time WSOLA pitch shifter
+//     纯 C、渲染线程安全：没有 ObjC / 分配 / 日志 / 阻塞锁 / 嵌套 AU 调用
 // ============================================================================
+//
+// 做法：把输入流按「先重采样升/降调、再做时间拉伸恢复时长」合并成直接公式：
+//   输出帧 n 放在输出位置 base = n*S（帧长 W，50% 重叠，周期 Hann 窗）；
+//   该帧从输入位置 anchor 开始，以步长 r = 2^(cents/1200) 读取 W 个采样：
+//       y[k] = x(anchor + r*k)
+//   由于每帧锚点按 S 前进（1:1），整体保持时长；帧内以 r 倍速读取实现变调。
+//   anchor 在 ideal = base - L 附近 ±Δ 内做 WSOLA 互相关对齐，保证相邻帧
+//   在重叠区相位连续，避免梳状滤波声。
+//   固定引入 L 个采样的延迟（L = 3072 ≈ 64ms @48k），输入输出采样数一一对应，
+//   每块渲染进来多少帧就输出多少帧。
 
-typedef enum {
-    MPAudioLayoutUnsupported = 0,
-    MPAudioLayoutMonoFloat32 = 1,
-    MPAudioLayoutInterleavedStereoFloat32 = 2,
-    MPAudioLayoutNonInterleavedStereoFloat32 = 3,
-} MPAudioLayout;
+#define MPS_W 1024
+#define MPS_HOP 512
+#define MPS_DELTA 192
+#define MPS_CORR 64
+#define MPS_RING 8192
+#define MPS_RING_MASK (MPS_RING - 1)
+#define MPS_ACC 16384
+#define MPS_ACC_MASK (MPS_ACC - 1)
+#define MPS_LATENCY 3072
+#define MPS_MAX_FRAMES 4096
+#define MPS_MAX_STREAMS 6
 
-#define kMPMaxFrames 8192
-#define kMPMaxMixers 24
-
-typedef struct {
-    AudioUnit unit;
-    uint64_t order;
-    BOOL used;
-} MPMixerRec;
-
-static MPMixerRec gMPMixers[kMPMaxMixers];
-static pthread_mutex_t gMPMixersLock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t gMPMixerOrder = 0;
-
-// 当前处理的目标混音单元 + 代数（变更时递增，渲染线程据此重新读取格式）
-static uintptr_t gMPActiveUnit = 0;
-static uint64_t gMPActiveEpoch = 0;
-
-// 期望音高（音分，1 半音 = 100 音分），UI 修改后由 notify 回调写入
-static int gMPDesiredCents = 0;
-
-// 变调单元状态（由 gMPPitchLock 保护；渲染线程只用 trylock）
-static pthread_mutex_t gMPPitchLock = PTHREAD_MUTEX_INITIALIZER;
-static AudioUnit gMPPitchAU = NULL;
-static BOOL gMPPitchReady = NO;
-static AudioStreamBasicDescription gMPFmt;
-static int gMPLayout = MPAudioLayoutUnsupported;
-static int gMPChannels = 0;
-static BOOL gMPFmtValid = NO;
-static uintptr_t gMPFmtUnit = 0;
-static uint64_t gMPFmtEpoch = 0;
-static int gMPAppliedCents = 0;
-static double gMPSampleTime = 0.0;
-
-// 给 AUNewTimePitch 喂输入/取输出的静态缓冲（避免实时线程里 malloc）
-static float gMPFeed[2][kMPMaxFrames];
-static float gMPOut[2][kMPMaxFrames];
-static float gMPCallbackBuf[2][kMPMaxFrames];
-static uint32_t gMPFeedFrames = 0;
-
-static _Thread_local int tMPInPitchRender = 0;
-
-// 控制队列（非实时线程）：格式查询与 AU 创建都在这里做，渲染线程只读缓存
-static dispatch_queue_t gMPControlQueue = NULL;
-static int gMPProbePending = 0;
-static int gMPRenderLogCount = 0;
-static int gMPProbeLogCount = 0;
+static float gMPSWin[MPS_W];
+static int gMPSWinReady = 0;
 
 typedef struct {
-    AudioBufferList list;
-    AudioBuffer extra;
-} MPABL2;
+    uintptr_t key;       // AudioUnit 指针
+    int channels;        // 1 / 2
+    int interleaved;     // 1 = 单 buffer 交织；0 = 每声道一个 buffer（planar）
+    int active;          // 当前是否在变调处理
+    int layout;
+    int havePrev;
+    int busy;
+    float ratio;
+    int64_t lastAnchor;
+    int64_t inPos;
+    int64_t outPos;
+    uint64_t nextFrame;
+    float in[2][MPS_RING];
+    float acc[2][MPS_ACC];
+} MPSStream;
 
-static BOOL MPLayoutFromFormat(const AudioStreamBasicDescription *f, MPAudioLayout *layoutOut, int *chOut) {
-    if (!f) return NO;
-    if (f->mFormatID != kAudioFormatLinearPCM) return NO;
-    if ((f->mFormatFlags & kAudioFormatFlagIsFloat) == 0) return NO;
-    if (f->mBitsPerChannel != 32) return NO;
-    if (f->mSampleRate < 8000.0 || f->mSampleRate > 192000.0 || !isfinite(f->mSampleRate)) return NO;
+static MPSStream gMPSStreams[MPS_MAX_STREAMS];
+static pthread_mutex_t gMPSRegLock = PTHREAD_MUTEX_INITIALIZER;
 
-    BOOL nonInterleaved = (f->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-    UInt32 ch = f->mChannelsPerFrame;
-    MPAudioLayout layout = MPAudioLayoutUnsupported;
-    if (!nonInterleaved && ch == 1 && f->mBytesPerFrame == sizeof(float)) {
-        layout = MPAudioLayoutMonoFloat32;
-    } else if (!nonInterleaved && ch == 2 && f->mBytesPerFrame == sizeof(float) * 2) {
-        layout = MPAudioLayoutInterleavedStereoFloat32;
-    } else if (nonInterleaved && ch == 2 && f->mBytesPerFrame == sizeof(float)) {
-        layout = MPAudioLayoutNonInterleavedStereoFloat32;
+static void MPSInit(void) {
+    if (gMPSWinReady) return;
+    for (int k = 0; k < MPS_W; k++) {
+        gMPSWin[k] = 0.5f * (1.0f - cosf(6.283185307179586f * (float)k / (float)MPS_W));
     }
-    if (layout == MPAudioLayoutUnsupported) return NO;
-    if (layoutOut) *layoutOut = layout;
-    if (chOut) *chOut = (int)ch;
-    return YES;
+    memset(gMPSStreams, 0, sizeof(gMPSStreams));
+    gMPSWinReady = 1;
 }
 
-static void MPMixersRecomputeActiveLocked(void) {
-    AudioUnit best = NULL;
-    uint64_t bestOrder = 0;
-    for (int i = 0; i < kMPMaxMixers; i++) {
-        if (gMPMixers[i].used && gMPMixers[i].order >= bestOrder) {
-            best = gMPMixers[i].unit;
-            bestOrder = gMPMixers[i].order;
-        }
-    }
-    uintptr_t old = __atomic_load_n(&gMPActiveUnit, __ATOMIC_RELAXED);
-    if (old != (uintptr_t)best) {
-        __atomic_store_n(&gMPActiveUnit, (uintptr_t)best, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&gMPActiveEpoch, 1, __ATOMIC_RELEASE);
-        MPLog(@"active mixer -> %p", best);
-    }
+static void MPSReset(MPSStream *s) {
+    memset(s->in, 0, sizeof(s->in));
+    memset(s->acc, 0, sizeof(s->acc));
+    s->inPos = 0;
+    s->outPos = 0;
+    s->nextFrame = 0;
+    s->lastAnchor = 0;
+    s->havePrev = 0;
 }
 
-static void MPMixerRegister(AudioUnit unit) {
-    if (!unit) return;
-    AudioComponent comp = AudioComponentInstanceGetComponent(unit);
-    AudioComponentDescription desc;
-    if (!comp || AudioComponentGetDescription(comp, &desc) != noErr) return;
-    if (desc.componentSubType != kAudioUnitSubType_MultiChannelMixer) return;
+// 读取输入环形缓冲（线性插值，越界返回 0）
+static inline float MPSRead(const MPSStream *s, int ch, double pos, int64_t inPos) {
+    if (pos < 0.0) return 0.0f;
+    int64_t i = (int64_t)pos;
+    if (i >= inPos) return 0.0f;
+    double frac = pos - (double)i;
+    float a = s->in[ch][(uint32_t)i & MPS_RING_MASK];
+    float b = 0.0f;
+    if (i + 1 < inPos) b = s->in[ch][(uint32_t)(i + 1) & MPS_RING_MASK];
+    return a + (float)((double)(b - a) * frac);
+}
 
-    pthread_mutex_lock(&gMPMixersLock);
-    int idx = -1;
-    for (int i = 0; i < kMPMaxMixers; i++) {
-        if (gMPMixers[i].used && gMPMixers[i].unit == unit) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0) {
-        for (int i = 0; i < kMPMaxMixers; i++) {
-            if (!gMPMixers[i].used) {
-                idx = i;
-                break;
+// 合成第 nextFrame 帧（在输入 [0, inPos) 可用时调用）
+static void MPSSynthFrame(MPSStream *s, int64_t inPos) {
+    int64_t base = (int64_t)s->nextFrame * MPS_HOP;
+    int64_t ideal = base - MPS_LATENCY;
+    double r = (double)s->ratio;
+    int64_t anchor = ideal;
+
+    // 完美衔接点大约在 ideal + (r-1)*HOP（上一帧的延续位置），围绕它搜索
+    int64_t center = ideal + (int64_t)llround((r - 1.0) * (double)MPS_HOP);
+    if (s->havePrev) {
+        int64_t prev = s->lastAnchor;
+        float bestScore = -1.0f;
+        int bestLam = 0;
+        for (int lam = -MPS_DELTA; lam <= MPS_DELTA; lam++) {
+            int64_t a = center + lam;
+            double corr = 0.0, energy = 0.0;
+            double pT = (double)prev + r * (double)MPS_HOP;
+            double pC = (double)a;
+            for (int k = 0; k < MPS_CORR; k++) {
+                float t = MPSRead(s, 0, pT, inPos);
+                float c = MPSRead(s, 0, pC, inPos);
+                corr += (double)t * (double)c;
+                energy += (double)c * (double)c;
+                pT += r;
+                pC += r;
+            }
+            float score = (float)((corr * corr) / (energy + 1e-9));
+            if (score > bestScore) {
+                bestScore = score;
+                bestLam = lam;
             }
         }
+        anchor = center + bestLam;
     }
-    if (idx >= 0) {
-        gMPMixers[idx].unit = unit;
-        gMPMixers[idx].order = ++gMPMixerOrder;
-        gMPMixers[idx].used = YES;
-        MPMixersRecomputeActiveLocked();
-        MPLog(@"mixer initialized: %p order=%llu", unit, (unsigned long long)gMPMixerOrder);
-    }
-    pthread_mutex_unlock(&gMPMixersLock);
-}
+    s->lastAnchor = anchor;
+    s->havePrev = 1;
 
-static void MPMixerRemove(AudioUnit unit) {
-    if (!unit) return;
-    pthread_mutex_lock(&gMPMixersLock);
-    for (int i = 0; i < kMPMaxMixers; i++) {
-        if (gMPMixers[i].used && gMPMixers[i].unit == unit) {
-            gMPMixers[i].used = NO;
-            gMPMixers[i].unit = NULL;
-            MPMixersRecomputeActiveLocked();
-            MPLog(@"mixer removed: %p", unit);
-            break;
+    int ch = s->channels;
+    for (int k = 0; k < MPS_W; k++) {
+        float w = gMPSWin[k];
+        double pos = (double)anchor + r * (double)k;
+        uint32_t oi = ((uint32_t)base + (uint32_t)k) & MPS_ACC_MASK;
+        s->acc[0][oi] += MPSRead(s, 0, pos, inPos) * w;
+        if (ch == 2) {
+            s->acc[1][oi] += MPSRead(s, 1, pos, inPos) * w;
         }
     }
-    pthread_mutex_unlock(&gMPMixersLock);
+    s->nextFrame++;
 }
 
-static void MPPitchDisposeLocked(void);
-static BOOL MPPitchEnsureLocked(const AudioStreamBasicDescription *fmt, int layout, int cents);
+// 渲染线程入口：outData 是某一层 AudioUnitRender 的 ioData
+static void MPSRender(uintptr_t key, AudioBufferList *io, uint32_t frames,
+                      int channels, int interleaved, int cents) {
+    if (!gMPSWinReady || !io || frames == 0 || frames > MPS_MAX_FRAMES) return;
+    if (channels < 1 || channels > 2) return;
 
-static void MPProbeFormatOnControlQueue(AudioUnit unit, uint64_t epoch) {
-    if (!unit) return;
-    pthread_mutex_lock(&gMPPitchLock);
-
-    // 确认该单元仍在混音单元表里（并且持有 gMPMixersLock 直到取完属性，
-    // AudioComponentInstanceDispose 的 hook 会在释放前先拿这把锁并摘除，
-    // 因此不会在已释放的 AudioUnit 上取属性）。
-    pthread_mutex_lock(&gMPMixersLock);
-    BOOL registered = NO;
-    for (int i = 0; i < kMPMaxMixers; i++) {
-        if (gMPMixers[i].used && gMPMixers[i].unit == unit) { registered = YES; break; }
+    MPSStream *s = NULL;
+    if (pthread_mutex_trylock(&gMPSRegLock) == 0) {
+        int empty = -1;
+        for (int i = 0; i < MPS_MAX_STREAMS; i++) {
+            if (gMPSStreams[i].key == key) { s = &gMPSStreams[i]; break; }
+            if (empty < 0 && gMPSStreams[i].key == 0) empty = i;
+        }
+        if (!s && empty >= 0) {
+            s = &gMPSStreams[empty];
+            s->key = key;
+            s->active = 0;
+            s->channels = channels;
+            s->interleaved = interleaved;
+            s->havePrev = 0;
+            s->inPos = 0;
+            s->outPos = 0;
+            s->nextFrame = 0;
+            s->lastAnchor = 0;
+        }
+        pthread_mutex_unlock(&gMPSRegLock);
     }
-    if (!registered) {
-        pthread_mutex_unlock(&gMPMixersLock);
-        pthread_mutex_unlock(&gMPPitchLock);
+    if (!s) return;
+
+    // 同一流同一时刻只允许一个线程处理；已有线程在处理则本次原样旁路
+    if (__atomic_exchange_n(&s->busy, 1, __ATOMIC_ACQUIRE)) return;
+
+    if (cents == 0) {
+        if (s->active) s->active = 0;
+        __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
         return;
+    }
+
+    // 校验 ioData 布局是否与格式一致
+    AudioBufferList *abl = io;
+    if (interleaved || channels == 1) {
+        if (abl->mNumberBuffers < 1) { __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE); return; }
+        AudioBuffer *b0 = &abl->mBuffers[0];
+        if (!b0->mData || b0->mDataByteSize < frames * (UInt32)(sizeof(float) * channels)) {
+            __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
+            return;
+        }
+    } else {
+        if (abl->mNumberBuffers < 2) { __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE); return; }
+        AudioBuffer *b0 = &abl->mBuffers[0];
+        AudioBuffer *b1 = &abl->mBuffers[1];
+        if (!b0->mData || !b1->mData ||
+            b0->mDataByteSize < frames * (UInt32)sizeof(float) ||
+            b1->mDataByteSize < frames * (UInt32)sizeof(float)) {
+            __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+
+    if (s->channels != channels || s->interleaved != interleaved) {
+        s->channels = channels;
+        s->interleaved = interleaved;
+        if (s->active) {
+            s->active = 0;
+            s->havePrev = 0;
+            s->inPos = 0;
+            s->outPos = 0;
+            s->nextFrame = 0;
+            s->lastAnchor = 0;
+        }
+    }
+    if (!s->active) {
+        MPSReset(s);
+        s->active = 1;
+    }
+    s->ratio = exp2f((float)cents / 1200.0f);
+
+    // 1) 写入本块输入到环形缓冲
+    {
+        int64_t ip = s->inPos;
+        if (interleaved) {
+            const float *src = (const float *)abl->mBuffers[0].mData;
+            if (channels == 2) {
+                for (uint32_t i = 0; i < frames; i++) {
+                    uint32_t idx = (uint32_t)(ip + (int64_t)i) & MPS_RING_MASK;
+                    s->in[0][idx] = src[i * 2];
+                    s->in[1][idx] = src[i * 2 + 1];
+                }
+            } else {
+                for (uint32_t i = 0; i < frames; i++) {
+                    float v = src[i];
+                    uint32_t idx = (uint32_t)(ip + (int64_t)i) & MPS_RING_MASK;
+                    s->in[0][idx] = v;
+                    s->in[1][idx] = v;
+                }
+            }
+        } else {
+            const float *l = (const float *)abl->mBuffers[0].mData;
+            const float *r = (channels == 2) ? (const float *)abl->mBuffers[1].mData : l;
+            for (uint32_t i = 0; i < frames; i++) {
+                uint32_t idx = (uint32_t)(ip + (int64_t)i) & MPS_RING_MASK;
+                s->in[0][idx] = l[i];
+                s->in[1][idx] = r[i];
+            }
+        }
+        s->inPos += (int64_t)frames;
+    }
+
+    const int64_t inPos = s->inPos;
+    const double r = (double)s->ratio;
+
+    // 2) 生成所有输入已就绪的输出帧（最迟可读到 anchor + r*(W-1)+1）
+    while (1) {
+        int64_t base = (int64_t)s->nextFrame * MPS_HOP;
+        int64_t ideal = base - MPS_LATENCY;
+        double maxNeed = (double)ideal + (r - 1.0) * (double)MPS_HOP +
+                         (double)MPS_DELTA + r * (double)MPS_W + 4.0;
+        if (maxNeed > (double)inPos) break;
+        MPSSynthFrame(s, inPos);
+    }
+
+    // 3) 输出 frames 个采样（重叠相加完成，可安全取出并清零）
+    if (interleaved) {
+        float *dst = (float *)abl->mBuffers[0].mData;
+        if (channels == 2) {
+            for (uint32_t i = 0; i < frames; i++) {
+                uint32_t ai = (uint32_t)s->outPos & MPS_ACC_MASK;
+                float l = s->acc[0][ai];
+                float rr = s->acc[1][ai];
+                s->acc[0][ai] = 0.0f;
+                s->acc[1][ai] = 0.0f;
+                s->outPos++;
+                dst[i * 2] = l;
+                dst[i * 2 + 1] = rr;
+            }
+        } else {
+            for (uint32_t i = 0; i < frames; i++) {
+                uint32_t ai = (uint32_t)s->outPos & MPS_ACC_MASK;
+                float l = s->acc[0][ai];
+                s->acc[0][ai] = 0.0f;
+                s->acc[1][ai] = 0.0f;
+                s->outPos++;
+                dst[i] = l;
+            }
+        }
+    } else {
+        float *dl = (float *)abl->mBuffers[0].mData;
+        float *dr = (channels == 2) ? (float *)abl->mBuffers[1].mData : dl;
+        for (uint32_t i = 0; i < frames; i++) {
+            uint32_t ai = (uint32_t)s->outPos & MPS_ACC_MASK;
+            float l = s->acc[0][ai];
+            float rr = s->acc[1][ai];
+            s->acc[0][ai] = 0.0f;
+            s->acc[1][ai] = 0.0f;
+            s->outPos++;
+            dl[i] = l;
+            if (channels == 2) dr[i] = rr;
+        }
+    }
+
+    __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
+}
+
+// ============================================================================
+//                           Audio daemon (audiomxd)
+// ============================================================================
+
+static OSStatus (*gMPOrigAudioUnitRender)(AudioUnit unit,
+                                          AudioUnitRenderActionFlags *ioActionFlags,
+                                          const AudioTimeStamp *inTimeStamp,
+                                          UInt32 inOutputBusNumber,
+                                          UInt32 inNumberFrames,
+                                          AudioBufferList *ioData) = NULL;
+
+static pthread_key_t gMPDepthKey;
+static int gMPDepthKeyReady = 0;
+static int gMPHookInstalled = 0;
+static int gMPDaemonLogCount = 0;
+
+// 每 (unit) 的输出格式缓存（只在渲染线程第一次见到该 unit 时查一次）
+typedef struct {
+    uintptr_t key;
+    int8_t used;
+    int8_t valid;
+    int8_t channels;
+    int8_t interleaved;
+} MPFmtSlot;
+static MPFmtSlot gMPFmtSlots[8];
+static int gMPFmtNext = 0;
+static pthread_mutex_t gMPFmtLock = PTHREAD_MUTEX_INITIALIZER;
+
+static int MPGetOutputFormat(AudioUnit unit, UInt32 bus, int *outCh, int *outInterleaved) {
+    if (pthread_mutex_trylock(&gMPFmtLock) != 0) return 0;
+    uintptr_t key = (uintptr_t)unit;
+    for (int i = 0; i < 8; i++) {
+        if (gMPFmtSlots[i].used && gMPFmtSlots[i].key == key) {
+            int ok = gMPFmtSlots[i].valid;
+            if (ok) {
+                *outCh = gMPFmtSlots[i].channels;
+                *outInterleaved = gMPFmtSlots[i].interleaved;
+            }
+            pthread_mutex_unlock(&gMPFmtLock);
+            return ok;
+        }
     }
 
     AudioStreamBasicDescription f;
     memset(&f, 0, sizeof(f));
     UInt32 fsz = sizeof(f);
-    OSStatus fs = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
-                                       kAudioUnitScope_Output, 0, &f, &fsz);
-    pthread_mutex_unlock(&gMPMixersLock);
-
-    if (fs == noErr && fsz == sizeof(f)) {
-        MPAudioLayout layout = MPAudioLayoutUnsupported;
-        int ch = 0;
-        if (MPLayoutFromFormat(&f, &layout, &ch)) {
-            BOOL changed = !gMPFmtValid || (uintptr_t)unit != gMPFmtUnit ||
-                           memcmp(&f, &gMPFmt, sizeof(f)) != 0;
-            if (changed) {
-                gMPFmt = f;
-                gMPLayout = layout;
-                gMPChannels = ch;
-                gMPFmtValid = YES;
-                gMPFmtUnit = (uintptr_t)unit;
-                gMPFmtEpoch = epoch;
-                MPPitchDisposeLocked();
-                MPLog(@"probe: mixer fmt ok unit=%p sr=%.0f ch=%d layout=%d", unit, f.mSampleRate, ch, layout);
-            } else {
-                gMPFmtEpoch = epoch;
-            }
-            int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-            if (cents != 0) {
-                if (!gMPPitchReady) {
-                    MPPitchEnsureLocked(&gMPFmt, gMPLayout, cents);
-                } else if (gMPPitchAU) {
-                    AudioUnitSetParameter(gMPPitchAU, kNewTimePitchParam_Pitch,
-                                          kAudioUnitScope_Global, 0, (Float32)cents, 0);
-                    gMPAppliedCents = cents;
-                }
-            }
-        } else {
-            if (__atomic_fetch_add(&gMPProbeLogCount, 1, __ATOMIC_RELAXED) < 4) {
-                MPLog(@"probe: unsupported fmt id=0x%x flags=0x%x ch=%u bpf=%u sr=%.0f",
-                      (unsigned)f.mFormatID, (unsigned)f.mFormatFlags,
-                      (unsigned)f.mChannelsPerFrame, (unsigned)f.mBytesPerFrame, f.mSampleRate);
-            }
-            gMPFmtValid = NO;
-            gMPFmtUnit = (uintptr_t)unit;
-            gMPFmtEpoch = epoch;
-            gMPLayout = MPAudioLayoutUnsupported;
-            MPPitchDisposeLocked();
-        }
-    } else {
-        if (__atomic_fetch_add(&gMPProbeLogCount, 1, __ATOMIC_RELAXED) < 4) {
-            MPLog(@"probe: GetProperty failed fs=%d fsz=%u", (int)fs, (unsigned)fsz);
-        }
-        gMPFmtValid = NO;
-        gMPFmtUnit = (uintptr_t)unit;
-        gMPFmtEpoch = epoch;
-        gMPLayout = MPAudioLayoutUnsupported;
-        MPPitchDisposeLocked();
+    OSStatus st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat,
+                                       kAudioUnitScope_Output, bus, &f, &fsz);
+    int valid = 0, ch = 0, inter = 0;
+    if (st == noErr && fsz == sizeof(f) &&
+        f.mFormatID == kAudioFormatLinearPCM &&
+        (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+        f.mBitsPerChannel == 32 &&
+        f.mChannelsPerFrame >= 1 && f.mChannelsPerFrame <= 2 &&
+        f.mSampleRate >= 8000.0 && f.mSampleRate <= 192000.0) {
+        ch = (int)f.mChannelsPerFrame;
+        inter = (f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 0 : 1;
+        UInt32 expectFrame = inter ? (UInt32)(ch * 4) : 4u;
+        if (f.mBytesPerFrame == expectFrame) valid = 1;
     }
-    pthread_mutex_unlock(&gMPPitchLock);
+
+    int idx = gMPFmtNext % 8;
+    gMPFmtNext++;
+    gMPFmtSlots[idx].key = key;
+    gMPFmtSlots[idx].used = 1;
+    gMPFmtSlots[idx].valid = (int8_t)valid;
+    gMPFmtSlots[idx].channels = (int8_t)ch;
+    gMPFmtSlots[idx].interleaved = (int8_t)inter;
+
+    if (gMPDaemonLogCount < 12) {
+        gMPDaemonLogCount++;
+        // 一次性诊断日志（每个新 unit 一次），不在热路径重复
+        MPLog(@"daemon: new unit %p sr=%.0f ch=%d noninterleaved=%d valid=%d (st=%d flags=0x%x)",
+              (void *)key, f.mSampleRate, (int)f.mChannelsPerFrame,
+              (f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 1 : 0, valid, (int)st,
+              (unsigned)f.mFormatFlags);
+    }
+    pthread_mutex_unlock(&gMPFmtLock);
+    if (valid) {
+        *outCh = ch;
+        *outInterleaved = inter;
+    }
+    return valid;
 }
 
-static void MPPitchDisposeLocked(void);
-static void MPPitchDisposeLocked(void) {
-    if (gMPPitchAU) {
-        AudioUnit au = gMPPitchAU;
-        gMPPitchAU = NULL;
-        gMPPitchReady = NO;
-        AudioUnitUninitialize(au);
-        AudioComponentInstanceDispose(au);
-        MPLog(@"pitch unit disposed");
+static OSStatus MPAudioUnitRenderHook(AudioUnit unit,
+                                      AudioUnitRenderActionFlags *ioActionFlags,
+                                      const AudioTimeStamp *inTimeStamp,
+                                      UInt32 inOutputBusNumber,
+                                      UInt32 inNumberFrames,
+                                      AudioBufferList *ioData) {
+    int depth = 0;
+    if (gMPDepthKeyReady) {
+        depth = (int)(intptr_t)pthread_getspecific(gMPDepthKey);
+        pthread_setspecific(gMPDepthKey, (void *)(intptr_t)(depth + 1));
     }
-    gMPPitchReady = NO;
-    gMPAppliedCents = 0;
-}
-
-static OSStatus MPPitchInputProc(void *refCon,
-                                AudioUnitRenderActionFlags *ioActionFlags,
-                                const AudioTimeStamp *inTimeStamp,
-                                UInt32 inBusNumber,
-                                UInt32 inNumberFrames,
-                                AudioBufferList *ioData);
-
-static BOOL MPPitchEnsureLocked(const AudioStreamBasicDescription *fmt, int layout, int cents) {
-    if (gMPPitchAU && gMPPitchReady) {
-        return YES;
-    }
-    if (gMPPitchAU) {
-        MPPitchDisposeLocked();
-    }
-    int ch = (int)fmt->mChannelsPerFrame;
-    if (ch < 1 || ch > 2) return NO;
-
-    AudioComponentDescription desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.componentType = kAudioUnitType_FormatConverter;
-    desc.componentSubType = kAudioUnitSubType_NewTimePitch;
-    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
-    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    if (!comp) {
-        MPLog(@"pitch: component not found");
-        return NO;
-    }
-    AudioUnit au = NULL;
-    OSStatus st = AudioComponentInstanceNew(comp, &au);
-    if (st != noErr || !au) {
-        MPLog(@"pitch: instanceNew failed st=%d", (int)st);
-        return NO;
+    OSStatus st = gMPOrigAudioUnitRender(unit, ioActionFlags, inTimeStamp,
+                                         inOutputBusNumber, inNumberFrames, ioData);
+    if (gMPDepthKeyReady) {
+        pthread_setspecific(gMPDepthKey, (void *)(intptr_t)depth);
     }
 
-    AudioStreamBasicDescription a;
-    memset(&a, 0, sizeof(a));
-    a.mSampleRate = fmt->mSampleRate;
-    a.mFormatID = kAudioFormatLinearPCM;
-    a.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
-    a.mBytesPerPacket = sizeof(float);
-    a.mFramesPerPacket = 1;
-    a.mBytesPerFrame = sizeof(float);
-    a.mChannelsPerFrame = (UInt32)ch;
-    a.mBitsPerChannel = 32;
-
-    st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &a, sizeof(a));
-    if (st == noErr) {
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &a, sizeof(a));
-    }
-    UInt32 maxFrames = 4096;
-    if (st == noErr) {
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
-    }
-    if (st == noErr) {
-        AURenderCallbackStruct cb;
-        memset(&cb, 0, sizeof(cb));
-        cb.inputProc = MPPitchInputProc;
-        cb.inputProcRefCon = NULL;
-        st = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
-    }
-    if (st == noErr) {
-        st = AudioUnitInitialize(au);
-    }
-    if (st != noErr) {
-        MPLog(@"pitch: setup failed st=%d", (int)st);
-        if (au) AudioComponentInstanceDispose(au);
-        return NO;
-    }
-
-    AudioUnitSetParameter(au, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, 1.0f, 0);
-    AudioUnitSetParameter(au, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, (Float32)cents, 0);
-
-    gMPPitchAU = au;
-    gMPPitchReady = YES;
-    gMPAppliedCents = cents;
-    gMPLayout = layout;
-    gMPChannels = ch;
-    gMPSampleTime = 0.0;
-    MPLog(@"pitch ready: sr=%.0f ch=%d layout=%d cents=%d", a.mSampleRate, ch, layout, cents);
-    return YES;
-}
-
-static OSStatus MPPitchInputProc(void *refCon,
-                                AudioUnitRenderActionFlags *ioActionFlags,
-                                const AudioTimeStamp *inTimeStamp,
-                                UInt32 inBusNumber,
-                                UInt32 inNumberFrames,
-                                AudioBufferList *ioData) {
-    (void)refCon; (void)ioActionFlags; (void)inTimeStamp; (void)inBusNumber;
-    if (!ioData) return noErr;
-    for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
-        AudioBuffer *b = &ioData->mBuffers[i];
-        if (inNumberFrames == 0 || inNumberFrames > kMPMaxFrames) {
-            if (b->mData && b->mDataByteSize > 0) {
-                memset(b->mData, 0, b->mDataByteSize);
+    // 只处理最外层渲染的输出总线 0（系统最终混音输出）；嵌套渲染/麦克风总线不碰
+    if (st == noErr && depth == 0 && unit && ioData &&
+        inOutputBusNumber == 0 && inNumberFrames > 0 && inNumberFrames <= MPS_MAX_FRAMES) {
+        int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
+        if (cents != 0) {
+            int ch = 0, inter = 0;
+            if (MPGetOutputFormat(unit, inOutputBusNumber, &ch, &inter)) {
+                MPSRender((uintptr_t)unit, ioData, inNumberFrames, ch, inter, cents);
             }
-            continue;
-        }
-        if (!b->mData) {
-            if (i >= 2) continue;
-            b->mData = gMPCallbackBuf[i];
-            b->mDataByteSize = inNumberFrames * sizeof(float);
-        }
-        uint32_t cap = b->mDataByteSize / sizeof(float);
-        uint32_t w = inNumberFrames < cap ? inNumberFrames : cap;
-        uint32_t avail = ((int)i < gMPChannels) ? gMPFeedFrames : 0;
-        uint32_t cpy = w < avail ? w : avail;
-        float *dst = (float *)b->mData;
-        if (cpy > 0 && i < 2) {
-            memcpy(dst, gMPFeed[i], cpy * sizeof(float));
-        }
-        if (w > cpy) {
-            memset(dst + cpy, 0, (w - cpy) * sizeof(float));
         }
     }
-    return noErr;
-}
-
-static void MPPitchProcessLocked(AudioBufferList *ioData, UInt32 frames, const AudioTimeStamp *ts) {
-    (void)ts;
-    if (!gMPPitchReady || !gMPPitchAU || !ioData) return;
-    if (frames == 0 || frames > kMPMaxFrames) return;
-
-    // 1) 按当前缓冲布局把输入拍平到 gMPFeed（非交织 float32）
-    BOOL ok = NO;
-    switch (gMPLayout) {
-        case MPAudioLayoutMonoFloat32: {
-            if (ioData->mNumberBuffers >= 1) {
-                AudioBuffer *b = &ioData->mBuffers[0];
-                if (b->mData && b->mDataByteSize >= frames * sizeof(float)) {
-                    memcpy(gMPFeed[0], b->mData, frames * sizeof(float));
-                    ok = YES;
-                }
-            }
-            break;
-        }
-        case MPAudioLayoutInterleavedStereoFloat32: {
-            if (ioData->mNumberBuffers >= 1) {
-                AudioBuffer *b = &ioData->mBuffers[0];
-                if (b->mData && b->mDataByteSize >= frames * sizeof(float) * 2) {
-                    const float *src = (const float *)b->mData;
-                    float *l = gMPFeed[0];
-                    float *r = gMPFeed[1];
-                    for (UInt32 i = 0; i < frames; i++) {
-                        l[i] = src[i * 2];
-                        r[i] = src[i * 2 + 1];
-                    }
-                    ok = YES;
-                }
-            }
-            break;
-        }
-        case MPAudioLayoutNonInterleavedStereoFloat32: {
-            if (ioData->mNumberBuffers >= 2) {
-                AudioBuffer *b0 = &ioData->mBuffers[0];
-                AudioBuffer *b1 = &ioData->mBuffers[1];
-                if (b0->mData && b1->mData &&
-                    b0->mDataByteSize >= frames * sizeof(float) &&
-                    b1->mDataByteSize >= frames * sizeof(float)) {
-                    memcpy(gMPFeed[0], b0->mData, frames * sizeof(float));
-                    memcpy(gMPFeed[1], b1->mData, frames * sizeof(float));
-                    ok = YES;
-                }
-            }
-            break;
-        }
-        default:
-            break;
-    }
-    if (!ok) return;
-
-    // 2) 更新音高参数（音分）
-    int desired = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-    if (desired != gMPAppliedCents) {
-        AudioUnitSetParameter(gMPPitchAU, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, (Float32)desired, 0);
-        gMPAppliedCents = desired;
-    }
-
-    gMPFeedFrames = frames;
-
-    // 3) 渲染 AUNewTimePitch 到独立输出缓冲（不直接动原 ioData，失败时原音保留）
-    MPABL2 out;
-    memset(&out, 0, sizeof(out));
-    out.list.mNumberBuffers = (UInt32)gMPChannels;
-    AudioBuffer *ob = out.list.mBuffers;
-    ob[0].mNumberChannels = 1;
-    ob[0].mData = gMPOut[0];
-    ob[0].mDataByteSize = frames * sizeof(float);
-    if (gMPChannels == 2) {
-        ob[1].mNumberChannels = 1;
-        ob[1].mData = gMPOut[1];
-        ob[1].mDataByteSize = frames * sizeof(float);
-    }
-
-    AudioTimeStamp outTS;
-    memset(&outTS, 0, sizeof(outTS));
-    outTS.mFlags = kAudioTimeStampSampleTimeValid;
-    outTS.mSampleTime = gMPSampleTime;
-    gMPSampleTime += frames;
-
-    AudioUnitRenderActionFlags flags = 0;
-    tMPInPitchRender++;
-    OSStatus st = AudioUnitRender(gMPPitchAU, &flags, &outTS, 0, frames, &out.list);
-    tMPInPitchRender--;
-    if (st != noErr) return;
-
-    // 4) 写回原 ioData 的布局
-    switch (gMPLayout) {
-        case MPAudioLayoutMonoFloat32: {
-            AudioBuffer *b = &ioData->mBuffers[0];
-            memcpy(b->mData, gMPOut[0], frames * sizeof(float));
-            break;
-        }
-        case MPAudioLayoutInterleavedStereoFloat32: {
-            AudioBuffer *b = &ioData->mBuffers[0];
-            float *dst = (float *)b->mData;
-            const float *l = gMPOut[0];
-            const float *r = gMPOut[1];
-            for (UInt32 i = 0; i < frames; i++) {
-                dst[i * 2] = l[i];
-                dst[i * 2 + 1] = r[i];
-            }
-            break;
-        }
-        case MPAudioLayoutNonInterleavedStereoFloat32: {
-            AudioBuffer *b0 = &ioData->mBuffers[0];
-            AudioBuffer *b1 = &ioData->mBuffers[1];
-            memcpy(b0->mData, gMPOut[0], frames * sizeof(float));
-            memcpy(b1->mData, gMPOut[1], frames * sizeof(float));
-            break;
-        }
-        default:
-            break;
-    }
-}
-
-// 应用 UI 传来的半音数（音分计算在此）
-static void MPControlSetSemitones(int semis) {
-    semis = MPClampSemitones(semis);
-    int cents = semis * 100;
-    __atomic_store_n(&gMPDesiredCents, cents, __ATOMIC_RELEASE);
-
-    if (cents == 0) {
-        pthread_mutex_lock(&gMPPitchLock);
-        MPPitchDisposeLocked();
-        pthread_mutex_unlock(&gMPPitchLock);
-        MPLog(@"control: semitones=0 (bypass)");
-        return;
-    }
-    AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
-    if (active) {
-        uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
-        MPProbeFormatOnControlQueue(active, epoch);
-    }
-    MPLog(@"control: semitones=%d cents=%d (%s)", semis, cents, gMPPitchReady ? "unit ready" : "deferred");
+    return st;
 }
 
 static int gMPNotifyToken = 0;
 
-static void MPDaemonStartControl(void) {
-    // 读取当前全局 state（例如 Music 进程先设置、或上次残留）
+static void MPDaemonApplyState(int64_t state) {
+    int semis = MPClampSemitones((int)state);
+    int cents = semis * 100;
+    int old = __atomic_exchange_n(&gMPDesiredCents, cents, __ATOMIC_ACQ_REL);
+    if (old != cents) {
+        MPLog(@"daemon: pitch -> %+d semitones (%d cents)", semis, cents);
+    }
+}
+
+static void MPDaemonInstall(void) {
+    MPSInit();
+    if (!gMPHookInstalled) {
+        pthread_key_create(&gMPDepthKey, NULL);
+        gMPDepthKeyReady = 1;
+        MSHookFunction((void *)AudioUnitRender,
+                       (void *)MPAudioUnitRenderHook,
+                       (void **)&gMPOrigAudioUnitRender);
+        gMPHookInstalled = 1;
+        MPLog(@"daemon: AudioUnitRender hook installed in %@", NSProcessInfo.processInfo.processName);
+    }
+
     uint64_t state = 0;
     int t = 0;
     if (notify_register_check(kMPNotifyName.UTF8String, &t) == NOTIFY_STATUS_OK) {
         notify_get_state(t, &state);
         notify_cancel(t);
     }
-    int semis = MPClampSemitones((int)(int64_t)state);
-    dispatch_queue_t q = dispatch_queue_create("com.hkx.musicpitch.control", DISPATCH_QUEUE_SERIAL);
-    gMPControlQueue = q;
-    dispatch_async(q, ^{
-        MPControlSetSemitones(semis);
-    });
-    notify_register_dispatch(kMPNotifyName.UTF8String, &gMPNotifyToken, q, ^(int token) {
+    MPDaemonApplyState((int64_t)state);
+
+    notify_register_dispatch(kMPNotifyName.UTF8String, &gMPNotifyToken,
+                             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                             ^(int token) {
         uint64_t s = 0;
         if (notify_get_state(token, &s) != NOTIFY_STATUS_OK) return;
-        int v = MPClampSemitones((int)(int64_t)s);
-        MPControlSetSemitones(v);
+        MPDaemonApplyState((int64_t)s);
     });
-    MPLog(@"daemon control queue started, initial semitones=%d", semis);
-}
-
-// ---- AudioUnit life-cycle hooks：找到并跟踪系统混音用的 mcmx 单元 ----
-
-%hookf(OSStatus, AudioUnitInitialize, AudioUnit unit) {
-    OSStatus st = %orig;
-    if (st == noErr && gMPIsDaemon) {
-        MPMixerRegister(unit);
-        AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
-        int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-        if (active && cents != 0 && gMPControlQueue) {
-            uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
-            dispatch_async(gMPControlQueue, ^{
-                MPProbeFormatOnControlQueue(active, epoch);
-            });
-        }
-    }
-    return st;
-}
-
-%hookf(OSStatus, AudioUnitUninitialize, AudioUnit unit) {
-    // 先摘除再实际反初始化：保证控制队列 probe 不会操作正在销毁的单元
-    if (gMPIsDaemon) MPMixerRemove(unit);
-    OSStatus st = %orig;
-    return st;
-}
-
-%hookf(OSStatus, AudioComponentInstanceDispose, AudioComponentInstance inst) {
-    // 同上：先摘除（MPMixerRemove 只做指针比较，不访问该单元内部）
-    if (gMPIsDaemon && inst) MPMixerRemove((AudioUnit)inst);
-    OSStatus st = %orig;
-    return st;
-}
-
-%hookf(OSStatus, AudioUnitRender, AudioUnit unit,
-       AudioUnitRenderActionFlags *ioActionFlags,
-       const AudioTimeStamp *inTimeStamp,
-       UInt32 inBusNumber,
-       UInt32 inNumberFrames,
-       AudioBufferList *ioData) {
-    OSStatus st = %orig;
-    if (st != noErr || tMPInPitchRender || !gMPIsDaemon) return st;
-    if (!unit || !ioData || inNumberFrames == 0 || inBusNumber != 0) return st;
-
-    AudioUnit active = (AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE);
-    if (!active || unit != active) return st;
-
-    int rc = __atomic_fetch_add(&gMPRenderLogCount, 1, __ATOMIC_RELAXED);
-    if (rc < 6) {
-        MPLog(@"render: active mixer unit=%p frames=%u desired=%d ready=%d fmtValid=%d fmtUnit=%p",
-              unit, (unsigned)inNumberFrames,
-              __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE),
-              gMPPitchReady ? 1 : 0, gMPFmtValid ? 1 : 0, (void *)gMPFmtUnit);
-    }
-
-    // 实时线程：只读缓存状态；格式查询/AU 创建一律交给控制队列
-    if (!(gMPFmtValid && gMPFmtUnit == (uintptr_t)unit)) {
-        if (gMPControlQueue && __atomic_exchange_n(&gMPProbePending, 1, __ATOMIC_ACQ_REL) == 0) {
-            uint64_t epoch = __atomic_load_n(&gMPActiveEpoch, __ATOMIC_ACQUIRE);
-            dispatch_async(gMPControlQueue, ^{
-                __atomic_store_n(&gMPProbePending, 0, __ATOMIC_RELEASE);
-                MPProbeFormatOnControlQueue(unit, epoch);
-            });
-        }
-        return st;
-    }
-
-    int cents = __atomic_load_n(&gMPDesiredCents, __ATOMIC_ACQUIRE);
-    if (cents == 0) return st;
-
-    if (pthread_mutex_trylock(&gMPPitchLock) != 0) return st;
-    if ((AudioUnit)__atomic_load_n(&gMPActiveUnit, __ATOMIC_ACQUIRE) == unit &&
-        gMPFmtValid && gMPFmtUnit == (uintptr_t)unit) {
-        if (gMPPitchReady && gMPPitchAU) {
-            MPPitchProcessLocked(ioData, inNumberFrames, inTimeStamp);
-        }
-    }
-    pthread_mutex_unlock(&gMPPitchLock);
-    return st;
 }
 
 // ============================================================================
-//                              Music App overlay UI
+//                       Music App UI (悬浮按钮 + 调音面板)
 // ============================================================================
 
-@class MPFlutterController;
-
-static MPFlutterController *gMPController = nil;
 static int gMPUIToken = 0;
 
 static int MPReadSemitones(void) {
@@ -721,17 +579,29 @@ static NSString *MPNoteNameForShift(int semis) {
     return names[idx];
 }
 
-// 透明穿透容器：空白区域不拦截触摸，只有按钮/滑杆响应
+static UIColor *MPAccentColor(void) {
+    return [UIColor colorWithRed:250.0 / 255.0 green:45.0 / 255.0 blue:72.0 / 255.0 alpha:1.0];
+}
+
+@protocol MPOverlayLayoutDelegate <NSObject>
+- (void)overlayDidLayout:(UIView *)root;
+@end
+
+// 透明穿透容器：空白区域不拦截触摸，只有按钮/面板响应
 @interface MPOverlayRootView : UIView
+@property (nonatomic, weak) id<MPOverlayLayoutDelegate> layoutDelegate;
 @end
 @implementation MPOverlayRootView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *v = [super hitTest:point withEvent:event];
     return (v == self) ? nil : v;
 }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self.layoutDelegate overlayDidLayout:self];
+}
 @end
 
-// 找 Music 当前前台场景里的宿主窗口（不自己新建 UIWindow，避免 iOS 17 场景生命周期冲突）
 static UIWindow *MPFindHostWindow(void) {
     UIApplication *app = UIApplication.sharedApplication;
     if (!app) return nil;
@@ -754,10 +624,13 @@ static UIWindow *MPFindHostWindow(void) {
     return fallback;
 }
 
-@interface MPFlutterController : NSObject
-@property (nonatomic, weak) UIWindow *overlayWindow;
-@property (nonatomic, strong) UIView *overlayRoot;
-@property (nonatomic, strong) UIButton *entryButton;
+static NSString *const kMPPosXKey = @"com.hkx.musicpitch.entry.x";
+static NSString *const kMPPosYKey = @"com.hkx.musicpitch.entry.y";
+
+@interface MPPitchController : NSObject <MPOverlayLayoutDelegate>
+@property (nonatomic, weak) UIWindow *hostWindow;
+@property (nonatomic, strong) MPOverlayRootView *overlayRoot;
+@property (nonatomic, strong) UIView *entryView;
 @property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UIVisualEffectView *panel;
 @property (nonatomic, strong) UILabel *valueLabel;
@@ -766,244 +639,351 @@ static UIWindow *MPFindHostWindow(void) {
 @property (nonatomic, strong) UIButton *minusButton;
 @property (nonatomic, strong) UIButton *plusButton;
 @property (nonatomic, strong) UIButton *resetButton;
+@property (nonatomic, strong) UISelectionFeedbackGenerator *selectionFeedback;
 @property (nonatomic, assign) int semitones;
+@property (nonatomic, assign) CGFloat panelWidth;
+@property (nonatomic, assign) CGFloat panelHeight;
+- (UIButton *)makePillButtonWithTitle:(NSString *)title action:(SEL)action;
+- (CGPoint)clampedEntryCenter:(CGPoint)c inBounds:(CGRect)b insets:(UIEdgeInsets)ins;
+- (BOOL)attachToHostWindow;
+- (void)overlayDidLayout:(UIView *)root;
+- (void)applySemitones:(int)semis haptic:(BOOL)haptic;
+- (void)refreshUI;
+- (void)showPanel;
+- (void)hidePanel;
 @end
 
-@implementation MPFlutterController
+@implementation MPPitchController
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _semitones = MPReadSemitones();
+        _selectionFeedback = [[UISelectionFeedbackGenerator alloc] init];
+        [_selectionFeedback prepare];
+        _panelWidth = 340.0;
+        _panelHeight = 272.0;
     }
     return self;
+}
+
+- (UIButton *)makePillButtonWithTitle:(NSString *)title action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.75;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.35] forState:UIControlStateDisabled];
+    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
+    b.layer.cornerRadius = 21.0;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
 }
 
 - (BOOL)buildUI {
     UIWindow *w = MPFindHostWindow();
     if (!w) return NO;
-    self.overlayWindow = w;
+    self.hostWindow = w;
 
-    MPOverlayRootView *layerRoot = [[MPOverlayRootView alloc] initWithFrame:w.bounds];
-    layerRoot.backgroundColor = UIColor.clearColor;
-    layerRoot.userInteractionEnabled = YES;
-    layerRoot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [w addSubview:layerRoot];
-    self.overlayRoot = layerRoot;
+    MPOverlayRootView *root = [[MPOverlayRootView alloc] initWithFrame:w.bounds];
+    root.backgroundColor = UIColor.clearColor;
+    root.userInteractionEnabled = YES;
+    root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    root.layoutDelegate = self;
+    self.overlayRoot = root;
 
-    UIView *root = layerRoot;
-    CGRect bounds = root.bounds;
+    CGRect bounds = w.bounds;
 
-    // ---- 悬浮入口按钮 ----
-    UIButton *entry = [UIButton buttonWithType:UIButtonTypeCustom];
-    entry.frame = CGRectMake(bounds.size.width - 70, bounds.size.height * 0.40, 56, 56);
-    entry.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.82];
-    entry.layer.cornerRadius = 28;
-    entry.layer.borderWidth = 1.0;
-    entry.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
-    [entry setTitle:@"♯" forState:UIControlStateNormal];
-    [entry setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    entry.titleLabel.font = [UIFont systemFontOfSize:25 weight:UIFontWeightSemibold];
-    entry.accessibilityLabel = @"音乐音调";
-    entry.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [entry addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-    [entry addGestureRecognizer:pan];
+    // ---------------- 悬浮入口按钮 ----------------
+    CGFloat entrySize = 48.0;
+    UIView *entry = [[UIView alloc] initWithFrame:CGRectMake(bounds.size.width - 14.0 - entrySize,
+                                                             bounds.size.height * 0.44,
+                                                             entrySize, entrySize)];
+    entry.backgroundColor = UIColor.clearColor;
+    entry.userInteractionEnabled = YES;
 
-    // 小角标：当前半音数
-    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(32, -4, 30, 17)];
-    badge.text = @"";
+    UIVisualEffectView *entryBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    entryBlur.frame = entry.bounds;
+    entryBlur.userInteractionEnabled = NO;
+    entryBlur.layer.cornerRadius = entrySize * 0.5;
+    entryBlur.layer.cornerCurve = kCACornerCurveContinuous;
+    entryBlur.layer.masksToBounds = YES;
+    entryBlur.layer.borderWidth = 0.8;
+    entryBlur.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    [entry addSubview:entryBlur];
+
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:entry.bounds];
+    icon.contentMode = UIViewContentModeCenter;
+    UIImageSymbolConfiguration *iconCfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold];
+    UIImage *noteImg = [UIImage systemImageNamed:@"music.note" withConfiguration:iconCfg];
+    icon.image = [noteImg imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    icon.tintColor = UIColor.whiteColor;
+    icon.userInteractionEnabled = NO;
+    [entry addSubview:icon];
+
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(entrySize - 24.0, -5.0, 32.0, 19.0)];
     badge.textAlignment = NSTextAlignmentCenter;
     badge.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightBold];
-    badge.textColor = UIColor.blackColor;
-    badge.backgroundColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.0 alpha:1.0];
-    badge.layer.cornerRadius = 8.5;
+    badge.textColor = UIColor.whiteColor;
+    badge.backgroundColor = MPAccentColor();
+    badge.layer.cornerRadius = 9.5;
     badge.layer.masksToBounds = YES;
     badge.hidden = YES;
+    badge.userInteractionEnabled = NO;
     [entry addSubview:badge];
 
-    self.entryButton = entry;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(entryTapped)];
+    [entry addGestureRecognizer:tap];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(entryPanned:)];
+    [entry addGestureRecognizer:pan];
+
+    // 位置记忆
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kMPPosXKey] && [ud objectForKey:kMPPosYKey]) {
+        entry.center = CGPointMake([ud doubleForKey:kMPPosXKey], [ud doubleForKey:kMPPosYKey]);
+    }
+    entry.center = [self clampedEntryCenter:entry.center inBounds:bounds insets:w.safeAreaInsets];
+
+    self.entryView = entry;
     self.badgeLabel = badge;
     [root addSubview:entry];
 
-    // ---- 调音面板 ----
-    CGFloat pw = MIN(320.0, bounds.size.width - 28.0);
-    CGFloat ph = 212.0;
-    CGFloat px = (bounds.size.width - pw) * 0.5;
-    CGFloat py = MAX(70.0, bounds.size.height * 0.135);
-
+    // ---------------- 调音面板 ----------------
     UIBlurEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
     UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:effect];
-    panel.frame = CGRectMake(px, py, pw, ph);
-    panel.layer.cornerRadius = 26;
+    panel.layer.cornerRadius = 28.0;
+    panel.layer.cornerCurve = kCACornerCurveContinuous;
     panel.layer.masksToBounds = YES;
-    panel.layer.borderWidth = 0.6;
-    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    panel.layer.borderWidth = 0.8;
+    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
     panel.hidden = YES;
     panel.alpha = 0.0;
     self.panel = panel;
     [root addSubview:panel];
 
     UIView *content = panel.contentView;
+    CGFloat pw = self.panelWidth;
+    CGFloat ph = self.panelHeight;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 15, 150, 24)];
-    title.text = @"音乐音调";
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(22, 16, pw - 100, 24)];
+    title.text = @"音调";
     title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     title.textColor = UIColor.whiteColor;
     [content addSubview:title];
 
-    UIButton *reset = [UIButton buttonWithType:UIButtonTypeCustom];
-    reset.frame = CGRectMake(pw - 100, 14, 46, 26);
-    [reset setTitle:@"还原" forState:UIControlStateNormal];
-    [reset setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.85] forState:UIControlStateNormal];
-    reset.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    reset.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
-    reset.layer.cornerRadius = 13;
-    [reset addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.resetButton = reset;
-    [content addSubview:reset];
-
     UIButton *close = [UIButton buttonWithType:UIButtonTypeCustom];
-    close.frame = CGRectMake(pw - 46, 12, 32, 30);
-    [close setTitle:@"✕" forState:UIControlStateNormal];
-    [close setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.72] forState:UIControlStateNormal];
-    close.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    [close addTarget:self action:@selector(hidePanel) forControlEvents:UIControlEventTouchUpInside];
+    close.frame = CGRectMake(pw - 22 - 30, 13, 30, 30);
+    UIImage *xImg = [UIImage systemImageNamed:@"xmark"
+                                withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightBold]];
+    [close setImage:[xImg imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate] forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:1.0 alpha:0.72];
+    close.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.11];
+    close.layer.cornerRadius = 15.0;
+    [close addTarget:self action:@selector(hidePanelTapped) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:close];
 
-    UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(20, 44, pw - 40, 40)];
-    value.font = [UIFont systemFontOfSize:32 weight:UIFontWeightBold];
+    UILabel *value = [[UILabel alloc] initWithFrame:CGRectMake(22, 46, pw - 44, 44)];
+    value.font = [UIFont systemFontOfSize:36 weight:UIFontWeightHeavy];
     value.textColor = UIColor.whiteColor;
     value.adjustsFontSizeToFitWidth = YES;
-    value.minimumScaleFactor = 0.7;
+    value.minimumScaleFactor = 0.6;
     self.valueLabel = value;
     [content addSubview:value];
 
-    UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(20, 86, pw - 40, 18)];
+    UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(22, 92, pw - 44, 18)];
     detail.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
     detail.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
     self.detailLabel = detail;
     [content addSubview:detail];
 
-    UIButton *minus = [UIButton buttonWithType:UIButtonTypeCustom];
-    minus.frame = CGRectMake(20, 120, 36, 36);
-    [minus setTitle:@"−" forState:UIControlStateNormal];
-    [minus setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    minus.titleLabel.font = [UIFont systemFontOfSize:25 weight:UIFontWeightMedium];
-    minus.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
-    minus.layer.cornerRadius = 18;
-    [minus addTarget:self action:@selector(minusTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.minusButton = minus;
-    [content addSubview:minus];
-
-    UIButton *plus = [UIButton buttonWithType:UIButtonTypeCustom];
-    plus.frame = CGRectMake(pw - 56, 120, 36, 36);
-    [plus setTitle:@"+" forState:UIControlStateNormal];
-    [plus setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    plus.titleLabel.font = [UIFont systemFontOfSize:24 weight:UIFontWeightMedium];
-    plus.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
-    plus.layer.cornerRadius = 18;
-    [plus addTarget:self action:@selector(plusTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.plusButton = plus;
-    [content addSubview:plus];
-
-    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(64, 120, pw - 128, 36)];
+    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(22, 124, pw - 44, 32)];
     slider.minimumValue = (float)kMPMinSemitones;
     slider.maximumValue = (float)kMPMaxSemitones;
     slider.continuous = YES;
-    slider.minimumTrackTintColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.0 alpha:1.0];
-    slider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+    slider.minimumTrackTintColor = MPAccentColor();
+    slider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.18];
     [slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
+    slider.accessibilityLabel = @"音调半音";
     self.slider = slider;
     [content addSubview:slider];
 
-    UILabel *minLabel = [[UILabel alloc] initWithFrame:CGRectMake(64, 158, 40, 14)];
-    minLabel.text = @"−12";
-    minLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightMedium];
-    minLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
-    [content addSubview:minLabel];
+    CGFloat usable = pw - 44.0;
+    UILabel *minLab = [[UILabel alloc] initWithFrame:CGRectMake(22, 160, 100, 14)];
+    minLab.text = @"−12 降八度";
+    minLab.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    minLab.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
+    [content addSubview:minLab];
 
-    UILabel *midLabel = [[UILabel alloc] initWithFrame:CGRectMake((pw - 40) * 0.5, 158, 40, 14)];
-    midLabel.text = @"0";
-    midLabel.textAlignment = NSTextAlignmentCenter;
-    midLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightMedium];
-    midLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
-    [content addSubview:midLabel];
+    UILabel *midLab = [[UILabel alloc] initWithFrame:CGRectMake(22 + (usable - 60.0) * 0.5, 160, 60, 14)];
+    midLab.text = @"0 原调";
+    midLab.textAlignment = NSTextAlignmentCenter;
+    midLab.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    midLab.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
+    [content addSubview:midLab];
 
-    UILabel *maxLabel = [[UILabel alloc] initWithFrame:CGRectMake(pw - 104, 158, 40, 14)];
-    maxLabel.text = @"+12";
-    maxLabel.textAlignment = NSTextAlignmentRight;
-    maxLabel.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightMedium];
-    maxLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
-    [content addSubview:maxLabel];
+    UILabel *maxLab = [[UILabel alloc] initWithFrame:CGRectMake(pw - 22 - 100, 160, 100, 14)];
+    maxLab.text = @"+12 升八度";
+    maxLab.textAlignment = NSTextAlignmentRight;
+    maxLab.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    maxLab.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
+    [content addSubview:maxLab];
 
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 184, pw - 32, 16)];
-    hint.text = @"滑动调节 · 升调 / 降调不变速 · 0 为原调";
-    hint.textAlignment = NSTextAlignmentCenter;
-    hint.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
-    hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.36];
-    [content addSubview:hint];
+    CGFloat by = 194.0;
+    CGFloat gap = 8.0;
+    CGFloat bw = (usable - gap * 2.0) / 3.0;
+    UIButton *minus = [self makePillButtonWithTitle:@"−1 半音" action:@selector(minusTapped)];
+    minus.frame = CGRectMake(22, by, bw, 42);
+    self.minusButton = minus;
+    [content addSubview:minus];
+
+    UIButton *reset = [self makePillButtonWithTitle:@"还原" action:@selector(resetTapped)];
+    reset.frame = CGRectMake(22 + bw + gap, by, bw, 42);
+    self.resetButton = reset;
+    [content addSubview:reset];
+
+    UIButton *plus = [self makePillButtonWithTitle:@"+1 半音" action:@selector(plusTapped)];
+    plus.frame = CGRectMake(22 + (bw + gap) * 2.0, by, bw, 42);
+    self.plusButton = plus;
+    [content addSubview:plus];
+
+    panel.frame = CGRectMake((bounds.size.width - pw) * 0.5,
+                             (bounds.size.height - ph) * 0.5 - bounds.size.height * 0.06,
+                             pw, ph);
 
     [self refreshUI];
-    MPLog(@"UI ready bounds=%.0fx%.0f initial=%d host=%@", bounds.size.width, bounds.size.height, self.semitones, NSStringFromClass([w class]));
+    MPLog(@"UI ready window=%@ bounds=%.0fx%.0f initial=%d",
+          NSStringFromClass([w class]), bounds.size.width, bounds.size.height, self.semitones);
     return YES;
 }
 
-- (void)applySemitones:(int)semis notify:(BOOL)shouldNotify {
+- (CGPoint)clampedEntryCenter:(CGPoint)c inBounds:(CGRect)b insets:(UIEdgeInsets)ins {
+    CGFloat r = 24.0;
+    CGFloat minX = ins.left + r + 8.0;
+    CGFloat maxX = b.size.width - ins.right - r - 8.0;
+    CGFloat minY = ins.top + r + 8.0;
+    CGFloat maxY = b.size.height - ins.bottom - r - 12.0;
+    if (maxX < minX) maxX = minX;
+    if (maxY < minY) maxY = minY;
+    c.x = MAX(minX, MIN(maxX, c.x));
+    c.y = MAX(minY, MIN(maxY, c.y));
+    return c;
+}
+
+- (BOOL)attachToHostWindow {
+    if (!self.overlayRoot) return NO;
+    UIWindow *w = MPFindHostWindow();
+    if (!w) return NO;
+    self.hostWindow = w;
+    if (self.overlayRoot.superview == w) {
+        [w bringSubviewToFront:self.overlayRoot];
+        return YES;
+    }
+    [self.overlayRoot removeFromSuperview];
+    self.overlayRoot.frame = w.bounds;
+    [w addSubview:self.overlayRoot];
+    [self overlayDidLayout:self.overlayRoot];
+    return YES;
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    if (!gMPIsMusic) return;
+    UIWindow *key = nil;
+    if ([note.object isKindOfClass:[UIWindow class]]) key = (UIWindow *)note.object;
+    if (!key) key = MPFindHostWindow();
+    if (!key) return;
+    if (self.overlayRoot.superview != key) {
+        [self attachToHostWindow];
+    }
+}
+
+- (void)overlayDidLayout:(UIView *)root {
+    CGFloat bw = root.bounds.size.width;
+    CGFloat bh = root.bounds.size.height;
+    if (bw <= 0 || bh <= 0) return;
+    UIEdgeInsets ins = self.hostWindow ? self.hostWindow.safeAreaInsets : UIEdgeInsetsZero;
+    CGPoint ec = [self clampedEntryCenter:self.entryView.center inBounds:root.bounds insets:ins];
+    if (self.entryView.center.x != ec.x || self.entryView.center.y != ec.y) {
+        self.entryView.center = ec;
+    }
+    CGFloat pw = MIN(self.panelWidth, bw - 32.0);
+    CGFloat ph = self.panelHeight;
+    self.panel.frame = CGRectMake((bw - pw) * 0.5, (bh - ph) * 0.5 - bh * 0.06, pw, ph);
+}
+
+- (void)applySemitones:(int)semis haptic:(BOOL)haptic {
     semis = MPClampSemitones(semis);
+    if (semis == self.semitones) {
+        [self refreshUI];
+        return;
+    }
     self.semitones = semis;
-    if (shouldNotify) {
-        MPWriteSemitones(semis);
-        MPLog(@"UI set semitones=%d", semis);
+    MPWriteSemitones(semis);
+    if (haptic) {
+        [self.selectionFeedback selectionChanged];
+        [self.selectionFeedback prepare];
     }
     [self refreshUI];
+    MPLog(@"UI set semitones=%+d", semis);
 }
 
 - (void)refreshUI {
     int s = self.semitones;
-    if (self.slider.value != (float)s) {
+    if (lroundf(self.slider.value) != (long)s) {
         self.slider.value = (float)s;
     }
     if (s == 0) {
         self.valueLabel.text = @"原调";
-        self.detailLabel.text = @"未改变音高（听原声）";
+        self.detailLabel.text = @"未改变音高 · 与原曲一致";
         self.badgeLabel.hidden = YES;
-        self.resetButton.alpha = 0.38;
-        self.resetButton.userInteractionEnabled = NO;
-        self.entryButton.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        self.resetButton.enabled = NO;
+        self.resetButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
+        self.resetButton.alpha = 0.45;
     } else {
         self.valueLabel.text = [NSString stringWithFormat:@"%+d 半音", s];
-        NSString *dir = s > 0 ? @"升高" : @"降低";
-        self.detailLabel.text = [NSString stringWithFormat:@"C → %@ · %@ %d 个半音",
-                                 MPNoteNameForShift(s), dir, abs(s)];
+        NSString *dir = s > 0 ? @"升调" : @"降调";
+        self.detailLabel.text = [NSString stringWithFormat:@"%@ %d 个半音 · 音高 C → %@（不变速）",
+                                 dir, abs(s), MPNoteNameForShift(s)];
         self.badgeLabel.text = [NSString stringWithFormat:@"%+d", s];
         self.badgeLabel.hidden = NO;
+        self.resetButton.enabled = YES;
+        self.resetButton.backgroundColor = MPAccentColor();
         self.resetButton.alpha = 1.0;
-        self.resetButton.userInteractionEnabled = YES;
-        self.entryButton.layer.borderColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.0 alpha:0.82].CGColor;
     }
     self.minusButton.enabled = (s > kMPMinSemitones);
     self.plusButton.enabled = (s < kMPMaxSemitones);
-    self.minusButton.alpha = self.minusButton.enabled ? 1.0 : 0.35;
-    self.plusButton.alpha = self.plusButton.enabled ? 1.0 : 0.35;
+    self.minusButton.alpha = self.minusButton.enabled ? 1.0 : 0.38;
+    self.plusButton.alpha = self.plusButton.enabled ? 1.0 : 0.38;
 }
 
 - (void)showPanel {
+    [self.overlayRoot bringSubviewToFront:self.panel];
+    [self.overlayRoot bringSubviewToFront:self.entryView];
     self.panel.hidden = NO;
-    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+    self.panel.alpha = 0.0;
+    self.panel.transform = CGAffineTransformMakeScale(0.92, 0.92);
+    [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.5
+                        options:UIViewAnimationOptionAllowUserInteraction animations:^{
         self.panel.alpha = 1.0;
+        self.panel.transform = CGAffineTransformIdentity;
     } completion:nil];
 }
 
 - (void)hidePanel {
-    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
         self.panel.alpha = 0.0;
+        self.panel.transform = CGAffineTransformMakeScale(0.94, 0.94);
     } completion:^(BOOL finished) {
-        self.panel.hidden = YES;
+        if (self.panel.alpha < 0.05) {
+            self.panel.hidden = YES;
+            self.panel.transform = CGAffineTransformIdentity;
+        }
     }];
 }
 
-- (void)togglePanel {
+- (void)entryTapped {
     if (self.panel.hidden) {
         [self showPanel];
     } else {
@@ -1011,53 +991,70 @@ static UIWindow *MPFindHostWindow(void) {
     }
 }
 
-- (void)resetTapped {
-    [self applySemitones:0 notify:YES];
+- (void)hidePanelTapped {
+    [self hidePanel];
 }
 
-- (void)minusTapped {
-    [self applySemitones:self.semitones - 1 notify:YES];
-}
-
-- (void)plusTapped {
-    [self applySemitones:self.semitones + 1 notify:YES];
-}
-
-- (void)sliderChanged:(UISlider *)slider {
-    int s = (int)lroundf(slider.value);
-    [self applySemitones:s notify:YES];
-}
-
-- (void)handlePan:(UIPanGestureRecognizer *)pan {
-    UIView *v = pan.view;
+- (void)entryPanned:(UIPanGestureRecognizer *)pan {
+    UIView *v = self.entryView;
     UIView *parent = v.superview;
     if (!parent) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
         [parent bringSubviewToFront:v];
+        if (!self.panel.hidden) [parent bringSubviewToFront:self.panel];
     }
     CGPoint t = [pan translationInView:parent];
     CGPoint c = v.center;
     c.x += t.x;
     c.y += t.y;
-    CGFloat halfW = v.bounds.size.width * 0.5;
-    CGFloat halfH = v.bounds.size.height * 0.5;
-    c.x = MAX(halfW + 6.0, MIN(parent.bounds.size.width - halfW - 6.0, c.x));
-    c.y = MAX(halfH + 54.0, MIN(parent.bounds.size.height - halfH - 34.0, c.y));
-    v.center = c;
+    UIEdgeInsets ins = self.hostWindow ? self.hostWindow.safeAreaInsets : UIEdgeInsetsZero;
+    v.center = [self clampedEntryCenter:c inBounds:parent.bounds insets:ins];
     [pan setTranslation:CGPointZero inView:parent];
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setDouble:v.center.x forKey:kMPPosXKey];
+        [ud setDouble:v.center.y forKey:kMPPosYKey];
+        [ud synchronize];
+        [self.selectionFeedback selectionChanged];
+        [self.selectionFeedback prepare];
+    }
+}
+
+- (void)resetTapped {
+    [self applySemitones:0 haptic:YES];
+}
+
+- (void)minusTapped {
+    [self applySemitones:self.semitones - 1 haptic:YES];
+}
+
+- (void)plusTapped {
+    [self applySemitones:self.semitones + 1 haptic:YES];
+}
+
+- (void)sliderChanged:(UISlider *)slider {
+    int s = (int)lroundf(slider.value);
+    [self applySemitones:s haptic:YES];
+    if ((int)lroundf(slider.value) != s) slider.value = (float)s;
 }
 
 @end
 
+static MPPitchController *gMPController = nil;
+
 static BOOL MPStartMusicUI(void) {
     if (gMPController) return YES;
     @try {
-        MPFlutterController *c = [[MPFlutterController alloc] init];
+        MPPitchController *c = [[MPPitchController alloc] init];
         if ([c buildUI]) {
             gMPController = c;
+            [c attachToHostWindow];
+            [[NSNotificationCenter defaultCenter] addObserver:c
+                                                 selector:@selector(windowDidBecomeKey:)
+                                                     name:UIWindowDidBecomeKeyNotification
+                                                   object:nil];
             return YES;
         }
-        if (c.overlayRoot) [c.overlayRoot removeFromSuperview];
     } @catch (NSException *e) {
         MPLog(@"UI exception: %@ - %@", e.name, e.reason);
     }
@@ -1087,14 +1084,14 @@ static void MPTryStartMusicUI(int attempt) {
 %ctor {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName;
-        if ([proc isEqualToString:@"mediaserverd"] || [proc isEqualToString:@"mediaplaybackd"]) {
+        if ([proc isEqualToString:@"audiomxd"] || [proc isEqualToString:@"mediaserverd"]) {
             gMPIsDaemon = YES;
             MPLog(@"loaded into %@", proc);
-            MPDaemonStartControl();
+            MPDaemonInstall();
         } else if ([proc isEqualToString:@"Music"]) {
             gMPIsMusic = YES;
-            MPLog(@"loaded into Music");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MPLog(@"loaded into Music (UI only, no audio hooks)");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 MPTryStartMusicUI(0);
             });
         }

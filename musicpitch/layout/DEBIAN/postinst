@@ -1,0 +1,12 @@
+#!/bin/sh
+# 清理 0.2.0 独立播放器 App（本版回到 Music App 内实现）
+rm -rf "/var/jb/Applications/MusicPitch.app"
+if [ -x /var/jb/usr/bin/uicache ]; then
+  /var/jb/usr/bin/uicache -a >/dev/null 2>&1 || true
+fi
+rm -f /var/mobile/Library/Caches/MusicPitch.log /tmp/MusicPitch.log
+# 让新 dylib 在音频守护进程与 Music 中重新加载
+killall -9 Music >/dev/null 2>&1 || true
+killall -9 audiomxd >/dev/null 2>&1 || true
+killall -9 mediaserverd >/dev/null 2>&1 || true
+exit 0

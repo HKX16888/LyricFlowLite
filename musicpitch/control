@@ -1,21 +1,24 @@
 Package: com.hkx.musicpitch
-Name: MusicPitch 音乐音调
-Version: 0.1.1
+Name: MusicPitch 音乐音调（Apple Music 升调/降调）
+Version: 0.3.0
 Architecture: iphoneos-arm64
-Description: 给 Apple Music 增加「升调 / 降调」（变调不变速）控制。
- 0.1.1：修复 iOS 17 自带音乐闪退：
-   - 不再新建独立 UIWindow，改为把透明穿透的悬浮层挂到 Music 现有前台窗口上；
-     UI 启动失败不会崩，自动重试并记录异常。
-   - 音频格式查询与 AUNewTimePitch 创建全部移出实时渲染线程（改由控制队列处理），
-     渲染线程只读缓存、trylock，避免调用 AudioUnitGetProperty 造成卡死/掉进程。
-   - 注入进程增加 mediaplaybackd（iOS 17 起部分播放链路从 mediaserverd 拆出）。
-   - 未调音（0 半音）时完全旁路，不碰任何音频数据。
- 在 Music App 内显示一个可拖动的悬浮「♯」按钮，点开面板可滑动或点 ± 调节
- -12 ~ +12 半音（1 个八度），实时生效、只改音高不改速度；0 为原调 / 旁路。
- 原理：在系统混音的 AudioUnitRender 输出上，用 Apple 的 AUNewTimePitch 做实时变调，
- 对本地音乐/流媒体/第三方音乐 App 都生效。注意这是全局混音处理：调节期间其他同时
- 发声的系统声音也会一起变调，听完点面板里的「还原」即可回到原调。
- 日志：Music 沙盒 Library/Caches/MusicPitch.log；音频进程 /var/mobile/Library/Caches/MusicPitch.log。
+Description: 在 Apple Music App 内实现「升调 / 降调」（-12 ~ +12 半音，变调不变速）。
+ 0.3.0：回到 Music App 内实现（替换 0.2.0 独立播放器，安装时自动清理旧 App），并修复
+  0.1.x 在 iOS 17 上 Music 闪退且无效果的问题：
+   - 找到 iOS 17 的真正音频渲染进程：系统音频从 mediaserverd 拆到了 audiomxd。
+     本版只在 audiomxd（iOS 17+）和 mediaserverd（iOS 15/16）里挂钩 AudioUnitRender，
+     Music 进程里不安装任何音频 hook，只负责界面 —— 不再动 Music 自己的音频调用。
+   - 渲染线程严格实时安全：纯 C 的 WSOLA 变调（读采样 + 线性插值 + 互相关对齐 +
+     重叠相加），无 ObjC、无 malloc、无阻塞锁、无日志、无嵌套 AudioUnitRender；
+     只处理最外层渲染的输出总线 0，先校验输出为 float32 1~2 声道，其它格式原样旁路。
+   - 0 半音完全旁路，不引入延迟也不处理数据；非 0 时固定增加约 64ms 处理延迟。
+   - 界面重做：Music 内毛玻璃圆形音符悬浮按钮（可拖动、记忆位置、非 0 时显示半音角标），
+     点开圆角毛玻璃面板：大号读数、整数半音滑杆（−12 ~ +12）、−1 半音 / 还原 / +1 半音
+     按钮、触感反馈，配色跟随 Apple Music 红色；空白触摸穿透，不影响 Music 操作。
+  说明：与之前一样作用于系统输出混音，Apple Music / 本地音乐 / 其它 App 播放时生效；
+  调节期间系统其它同时发声也会一起变调，点「还原」即恢复原调。
+  日志：Music 沙盒 Library/Caches/MusicPitch.log；音频进程 /var/mobile/Library/Caches/MusicPitch.log
+  （不可写时 /tmp/MusicPitch.log）。
 Section: Tweaks
 Depends: mobilesubstrate, firmware (>= 15.0)
 Maintainer: 忘記也可以.

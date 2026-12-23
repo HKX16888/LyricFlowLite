@@ -1,6 +1,6 @@
 {
     Filter = {
         Bundles = ( "com.apple.Music" );
-        Executables = ( "mediaserverd", "mediaplaybackd" );
+        Executables = ( "audiomxd", "mediaserverd" );
     };
 }
