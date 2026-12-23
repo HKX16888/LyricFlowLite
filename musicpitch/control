@@ -1,0 +1,16 @@
+Package: com.hkx.musicpitch
+Name: MusicPitch 音乐音调
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: 给 Apple Music 增加「升调 / 降调」（变调不变速）控制。
+ 在 Music App 内显示一个可拖动的悬浮「♯」按钮，点开面板可滑动或点 ± 调节
+ -12 ~ +12 半音（1 个八度），实时生效、只改音高不改速度；0 为原调 / 旁路。
+ 原理：Apple Music 订阅流受 FairPlay DRM 保护，普通 AVPlayer 音频 tap 拿不到
+ 解码后 PCM；本插件在 mediaserverd 的 AudioUnitRender('mcmx' 系统混音) 输出上
+ 用 Apple 的 AUNewTimePitch 做实时变调，因此对当前系统音频输出生效（包括
+ Apple Music 的流媒体 / 本地歌曲 / 第三方音乐 App）。注意这是全局混音处理：
+ 调节期间其他同时发声的系统声音也会一起变调，听完点面板里的「还原」即可回到原调。
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 15.0)
+Maintainer: 忘記也可以.
+Author: 忘記也可以.

@@ -1,0 +1,45 @@
+name: Build MusicPitch
+
+on:
+  push:
+    branches: [ main, master ]
+    paths: [ 'musicpitch/**', '.github/workflows/build-musicpitch.yml' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+
+      - name: Control sanity check
+        run: |
+          cd musicpitch
+          if grep -qi '^Installed-Size' control; then
+            echo "::error::control 里不要手写 Installed-Size"
+            exit 1
+          fi
+          dup=$(grep -v '^ ' control | grep ':' | cut -d: -f1 | sort | uniq -d)
+          if [ -n "$dup" ]; then
+            echo "::error::control 有重复字段: $dup"
+            exit 1
+          fi
+          echo "control OK"
+
+      - name: Build package
+        run: |
+          cd musicpitch
+          chmod +x postinst 2>/dev/null || true
+          make clean
+          make package FINALPACKAGE=1 messages=yes
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicPitch-deb
+          path: musicpitch/packages/*.deb
+          if-no-files-found: error
