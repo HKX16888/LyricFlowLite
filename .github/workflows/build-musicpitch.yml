@@ -3,7 +3,7 @@ name: Build MusicPitch
 on:
   push:
     branches: [ main, master ]
-    paths: [ 'musicpitch/**', '.github/workflows/build-musicpitch.yml' ]
+    paths: [ 'musicpitchapp/**', '.github/workflows/build-musicpitch.yml' ]
   workflow_dispatch:
 
 jobs:
@@ -15,7 +15,7 @@ jobs:
 
       - name: Control sanity check
         run: |
-          cd musicpitch
+          cd musicpitchapp
           if grep -qi '^Installed-Size' control; then
             echo "::error::control 里不要手写 Installed-Size"
             exit 1
@@ -47,7 +47,7 @@ jobs:
       - name: Build package
         run: |
           set -e
-          cd musicpitch
+          cd musicpitchapp
           chmod +x postinst 2>/dev/null || true
           make clean
           make package FINALPACKAGE=1 messages=yes
@@ -56,5 +56,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: MusicPitch-deb
-          path: musicpitch/packages/*.deb
+          path: musicpitchapp/packages/*.deb
           if-no-files-found: error

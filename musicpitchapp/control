@@ -1,0 +1,22 @@
+Package: com.hkx.musicpitch
+Name: MusicPitch 音乐升降调（本地播放器）
+Version: 0.2.0
+Architecture: iphoneos-arm64
+Description: 独立本地音乐播放器：选本地 mp3 等音频，实时升调 / 降调、变速（变调不变速）。
+ 参考 TimePitch 的用法：导入本地歌曲后拖动「音调」与「速度」滑杆即时生效，
+ 不联网、不注入系统 Music App、不碰系统音频守护进程（0.1.x 注入版在 iOS 17 会闪退，已弃用）。
+ 功能：
+ - 右上角「导入音频」从「文件」选择本地 mp3 / m4a / wav / aiff / flac / aac / caf，
+   也可通过「文件」App 把歌曲放进 我的 iPhone › MusicPitch（已开启文件共享）。
+ - 音调：-12 ~ +12 半音（1 个八度），升调 / 降调实时生效，不变速。
+ - 速度：0.5x ~ 2.0x（0.05 步进），变速不变调。
+ - 进度条可拖动跳转、暂停 / 继续 / 播放结束重播、一键还原。
+ 原理：AVAudioEngine + AVAudioPlayerNode + AVAudioUnitTimePitch（苹果系统自带变调单元），
+ 全部在 App 内处理，只影响本播放器自己播放的歌。
+ 注意：Apple Music 里下载的受 DRM 保护的歌曲无法由第三方 App 解码播放，
+ 请导入本地 mp3 等无 DRM 文件。
+ 安装本版会自动删除 0.1.x 的注入插件文件（DynamicLibraries/MusicPitch.dylib 与 plist）。
+Section: Tweaks
+Depends: firmware (>= 15.0)
+Maintainer: 忘記也可以.
+Author: 忘記也可以.
