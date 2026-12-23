@@ -1,0 +1,12 @@
+#!/bin/sh
+# 清理旧 0.1.x 注入版（它会在 iOS 17 上让自带音乐闪退）
+rm -f "/var/jb/Library/MobileSubstrate/DynamicLibraries/MusicPitch.dylib" \
+      "/var/jb/Library/MobileSubstrate/DynamicLibraries/MusicPitch.plist"
+# 重新注册刚装好的 App
+if [ -x /var/jb/usr/bin/uicache ]; then
+  /var/jb/usr/bin/uicache -a >/dev/null 2>&1 || true
+elif command -v uicache >/dev/null 2>&1; then
+  uicache -a >/dev/null 2>&1 || true
+fi
+killall -9 Music >/dev/null 2>&1 || true
+exit 0
