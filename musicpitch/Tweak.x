@@ -131,9 +131,9 @@ static _Thread_local int tMPInPitchRender = 0;
 
 // 控制队列（非实时线程）：格式查询与 AU 创建都在这里做，渲染线程只读缓存
 static dispatch_queue_t gMPControlQueue = NULL;
-static _Atomic int gMPProbePending = 0;
-static _Atomic int gMPRenderLogCount = 0;
-static _Atomic int gMPProbeLogCount = 0;
+static int gMPProbePending = 0;
+static int gMPRenderLogCount = 0;
+static int gMPProbeLogCount = 0;
 
 typedef struct {
     AudioBufferList list;
@@ -227,6 +227,9 @@ static void MPMixerRemove(AudioUnit unit) {
     }
     pthread_mutex_unlock(&gMPMixersLock);
 }
+
+static void MPPitchDisposeLocked(void);
+static BOOL MPPitchEnsureLocked(const AudioStreamBasicDescription *fmt, int layout, int cents);
 
 static void MPProbeFormatOnControlQueue(AudioUnit unit, uint64_t epoch) {
     if (!unit) return;
