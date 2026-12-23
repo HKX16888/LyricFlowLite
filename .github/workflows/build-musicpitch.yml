@@ -23,7 +23,7 @@ jobs:
           sudo apt-get install -y libxml2-dev || sudo apt-get install -y libxml2 || true
           sudo update-alternatives --set fakeroot /usr/bin/fakeroot-sysv || true
           export THEOS="$RUNNER_TEMP/theos"
-          git clone --depth 1 https://github.com/theos/theos.git "$THEOS"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
           export THEOS
           mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
           URL="https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz"
