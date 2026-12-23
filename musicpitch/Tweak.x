@@ -537,7 +537,7 @@ static void MPDaemonInstall(void) {
     MPDaemonApplyState((int64_t)state);
 
     notify_register_dispatch(kMPNotifyName.UTF8String, &gMPNotifyToken,
-                             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                             dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
                              ^(int token) {
         uint64_t s = 0;
         if (notify_get_state(token, &s) != NOTIFY_STATUS_OK) return;
